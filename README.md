@@ -3,7 +3,9 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-111111.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-111111.svg)](LICENSE)
 [![CI](https://github.com/vieirinhasantana/agent-suite-oss/actions/workflows/ci.yml/badge.svg)](https://github.com/vieirinhasantana/agent-suite-oss/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/agent-suite-oss.svg)](https://pypi.org/project/agent-suite-oss/)
+[![PyPI](https://img.shields.io/pypi/v/agent-suite-oss?label=PyPI&cacheSeconds=300)](https://pypi.org/project/agent-suite-oss/)
+[![PyPI - Python](https://img.shields.io/pypi/pyversions/agent-suite-oss?cacheSeconds=300)](https://pypi.org/project/agent-suite-oss/)
+[![GitHub release](https://img.shields.io/github/v/release/vieirinhasantana/agent-suite-oss?cacheSeconds=300)](https://github.com/vieirinhasantana/agent-suite-oss/releases)
 
 Open-core Python 3.12+ foundation for building **dual-protocol AI agent services** with **MCP** (`stdio` + Streamable HTTP), **A2A** (`Agent Card` + task lifecycle), **AP2 mandates**, **Ed25519 cryptography**, a **decimal-safe SQLite sub-ledger**, and **HTTP 402 (`x402`) payments**.
 
