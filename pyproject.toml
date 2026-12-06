@@ -1,0 +1,84 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-suite-oss"
+version = "0.1.0"
+description = "Open-core shared platform libraries for AI agents (MCP + A2A + AP2 + Ed25519 + SQLite Ledger + x402)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+  { name = "vieirinhasantana" },
+]
+keywords = ["ai-agents", "mcp", "a2a", "ap2", "x402", "ed25519", "fastapi", "ledger"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
+dependencies = [
+  "cryptography>=42.0",
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "mcp>=1.10",
+  "pydantic>=2.7",
+  "PyJWT>=2.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/vieirinhasantana/agent-suite-oss"
+Repository = "https://github.com/vieirinhasantana/agent-suite-oss"
+Issues = "https://github.com/vieirinhasantana/agent-suite-oss/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = [
+  "src/agent_suite_oss",
+  "packages/core-a2a/src/core_a2a",
+  "packages/core-ap2/src/core_ap2",
+  "packages/core-auth/src/core_auth",
+  "packages/core-ledger/src/core_ledger",
+  "packages/core-mcp/src/core_mcp",
+  "packages/core-x402/src/core_x402",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/packages",
+  "/LICENSE",
+  "/README.md",
+  "/pyproject.toml",
+]
+exclude = [
+  "**/__pycache__",
+  "**/.pytest_cache",
+  "**/.ruff_cache",
+  "**/tests",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
