@@ -8,7 +8,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from core_ledger.domain.exceptions import (
     IdempotencyConflictError,
@@ -24,6 +24,7 @@ from core_ledger.domain.models import (
     Transaction,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
+from core_ledger.infrastructure.migrations import Migration, apply_sqlite_migrations
 from core_ledger.infrastructure.sqlite_schema import (
     SCHEMA_SQL,
     canonical_hash,
@@ -52,7 +53,10 @@ class SQLiteLedger:
             if self._db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.executescript(SCHEMA_SQL)
+            apply_sqlite_migrations(
+                self._conn,
+                (Migration(version=1, name="initial_ledger_schema", statements=(SCHEMA_SQL,)),),
+            )
 
     def _begin_immediate(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -64,8 +68,8 @@ class SQLiteLedger:
         if self._conn.in_transaction:
             self._conn.execute("ROLLBACK")
 
-    def _expire_stale_reservations(self, now_dt: datetime) -> None:
-        self._conn.execute(
+    def _expire_stale_reservations(self, now_dt: datetime) -> int:
+        cur = self._conn.execute(
             """
             UPDATE reservations
             SET status = ?, updated_at = ?
@@ -80,6 +84,20 @@ class SQLiteLedger:
                 to_epoch_us(now_dt),
             ),
         )
+        return int(cur.rowcount or 0)
+
+    def expire_stale_reservations(self, *, now: datetime | None = None) -> int:
+        """Mark expired pending reservations as EXPIRED and return the count updated."""
+        now_dt = utc_now(now)
+        with self._lock:
+            self._begin_immediate()
+            try:
+                count = self._expire_stale_reservations(now_dt)
+                self._commit()
+                return count
+            except Exception:
+                self._rollback()
+                raise
 
     def _committed_micros_for_day(
         self, agent_id: str, currency: str, day_utc: str
@@ -243,9 +261,11 @@ class SQLiteLedger:
                 now_iso,
             ),
         )
-        return self._conn.execute(
+        row = self._conn.execute(
             "SELECT * FROM reservations WHERE id = ?", (res_id,)
         ).fetchone()
+        assert row is not None
+        return cast(sqlite3.Row, row)
 
     def _handle_settled_reservation(
         self, row: sqlite3.Row, actual_amount_micros: int | None
@@ -328,7 +348,11 @@ class SQLiteLedger:
                 now_iso,
             ),
         )
-        return self._conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        row = self._conn.execute(
+            "SELECT * FROM transactions WHERE id = ?", (tx_id,)
+        ).fetchone()
+        assert row is not None
+        return cast(sqlite3.Row, row)
 
     def settle(
         self,

@@ -40,15 +40,9 @@ class SQLiteTaskStore:
 
     def create(self, task: TaskRecord, *, fingerprint: str | None = None) -> TaskRecord:
         with self._lock:
-            if task.idempotency_key is not None:
-                existing = self.get_by_idempotency_key(
-                    task.idempotency_key, fingerprint=fingerprint
-                )
-                if existing is not None:
-                    return existing
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                INSERT INTO a2a_tasks (
+                INSERT OR IGNORE INTO a2a_tasks (
                     task_id, idempotency_key, fingerprint, record_json, updated_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,
@@ -60,6 +54,12 @@ class SQLiteTaskStore:
                     task.updated_at.isoformat(),
                 ),
             )
+            if cur.rowcount == 0 and task.idempotency_key is not None:
+                existing = self.get_by_idempotency_key(
+                    task.idempotency_key, fingerprint=fingerprint
+                )
+                if existing is not None:
+                    return existing
             return task.model_copy(deep=True)
 
     def get(self, task_id: str) -> TaskRecord:

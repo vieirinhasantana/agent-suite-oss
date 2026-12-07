@@ -6,6 +6,8 @@ import contextlib
 import json
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -23,10 +25,14 @@ from core_ledger.domain.models import (
     Transaction,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
-from core_ledger.infrastructure.postgres_connection import connect_postgres
+from core_ledger.infrastructure.postgres_connection import (
+    PostgresConnectionPool,
+    create_postgres_pool,
+)
 from core_ledger.infrastructure.postgres_schema import (
     init_postgres_schema,
     pg_execute,
+    pg_execute_rowcount,
     pg_fetchall,
     pg_fetchone,
 )
@@ -44,14 +50,46 @@ from core_ledger.infrastructure.sqlite_schema import (
 class PostgresLedger:
     """Atomic PostgreSQL sub-ledger implementing LedgerRepository."""
 
-    def __init__(self, dsn: str = "", *, conn: Any | None = None) -> None:
-        if conn is None and not dsn:
-            raise ValueError("Provide a PostgreSQL DSN or an explicit DB-API connection")
+    def __init__(
+        self,
+        dsn: str = "",
+        *,
+        conn: Any | None = None,
+        pool: PostgresConnectionPool | None = None,
+    ) -> None:
+        if conn is None and pool is None and not dsn:
+            raise ValueError("Provide a PostgreSQL DSN, pool, or an explicit DB-API connection")
         self._dsn = dsn
-        self._lock = threading.RLock()
-        self._conn = conn if conn is not None else connect_postgres(dsn)
-        with self._lock:
-            init_postgres_schema(self._conn)
+        self._direct_lock = threading.RLock()
+        self._local = threading.local()
+        self._direct_conn = conn
+        self._pool: PostgresConnectionPool | None = None
+        self._owns_pool = False
+        if conn is None:
+            self._pool = pool if pool is not None else create_postgres_pool(dsn)
+            self._owns_pool = pool is None
+        with self._borrow_conn() as active_conn:
+            init_postgres_schema(active_conn)
+
+    @property
+    def _conn(self) -> Any:
+        return getattr(self._local, "conn", self._direct_conn)
+
+    @contextmanager
+    def _borrow_conn(self) -> Iterator[Any]:
+        if self._direct_conn is not None:
+            with self._direct_lock:
+                self._local.conn = self._direct_conn
+                yield self._direct_conn
+            return
+        assert self._pool is not None
+        with self._pool.connection() as pooled:
+            prev = getattr(self._local, "conn", None)
+            self._local.conn = pooled
+            try:
+                yield pooled
+            finally:
+                self._local.conn = prev
 
     def _begin(self) -> None:
         pg_execute(self._conn, "BEGIN")
@@ -67,8 +105,8 @@ class PostgresLedger:
         lock_key = f"ledger:{agent_id}:{currency}:{day_utc}"
         pg_execute(self._conn, "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
 
-    def _expire_stale_reservations(self, now_dt: datetime) -> None:
-        pg_execute(
+    def _expire_stale_reservations(self, now_dt: datetime) -> int:
+        return pg_execute_rowcount(
             self._conn,
             """
             UPDATE reservations
@@ -84,6 +122,19 @@ class PostgresLedger:
                 to_epoch_us(now_dt),
             ),
         )
+
+    def expire_stale_reservations(self, *, now: datetime | None = None) -> int:
+        """Mark expired pending reservations as EXPIRED and return the count updated."""
+        now_dt = utc_now(now)
+        with self._borrow_conn():
+            self._begin()
+            try:
+                count = self._expire_stale_reservations(now_dt)
+                self._commit()
+                return count
+            except Exception:
+                self._rollback()
+                raise
 
     def _committed_micros_for_day(
         self, agent_id: str, currency: str, day_utc: str
@@ -106,6 +157,7 @@ class PostgresLedger:
             """,
             (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
         )
+        assert settled_row is not None and pending_row is not None
         return int(settled_row["total"]), int(pending_row["total"])
 
     def _assert_daily_cap(
@@ -222,7 +274,7 @@ class PostgresLedger:
             }
         )
 
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
@@ -355,7 +407,7 @@ class PostgresLedger:
         now_iso = to_iso(now_dt)
         now_us = to_epoch_us(now_dt)
 
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 row = pg_fetchone(
@@ -438,6 +490,7 @@ class PostgresLedger:
                     "SELECT * FROM reservations WHERE id = %s",
                     (reservation_id,),
                 )
+                assert updated_res is not None
                 self._commit()
                 tx = row_to_transaction(tx_row)
                 return row_to_reservation(updated_res), tx, receipt_from_tx(tx)
@@ -450,7 +503,7 @@ class PostgresLedger:
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation:
         """Release a pending reservation so its budget becomes available again."""
         now_iso = to_iso(utc_now(now))
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 row = pg_fetchone(
@@ -478,6 +531,7 @@ class PostgresLedger:
                     "SELECT * FROM reservations WHERE id = %s",
                     (reservation_id,),
                 )
+                assert updated is not None
                 self._commit()
                 return row_to_reservation(updated)
             except Exception:
@@ -538,7 +592,7 @@ class PostgresLedger:
             }
         )
 
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
@@ -603,7 +657,7 @@ class PostgresLedger:
         now_dt = utc_now(now)
         target_day = day_utc or now_dt.strftime("%Y-%m-%d")
         norm_currency = currency.upper()
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 self._expire_stale_reservations(now_dt)
@@ -627,7 +681,7 @@ class PostgresLedger:
         self, agent_id: str | None = None, *, limit: int = 100
     ) -> list[Transaction]:
         """List immutable transactions ordered newest-first."""
-        with self._lock:
+        with self._borrow_conn():
             if agent_id is not None:
                 rows = pg_fetchall(
                     self._conn,
@@ -648,9 +702,12 @@ class PostgresLedger:
         return export_transactions_to_csv(self.list_transactions(agent_id=agent_id, limit=100_000))
 
     def close(self) -> None:
-        """Close the underlying PostgreSQL connection."""
-        with self._lock:
-            self._conn.close()
+        """Close the underlying PostgreSQL connection or pool."""
+        with self._direct_lock:
+            if self._direct_conn is not None:
+                self._direct_conn.close()
+            elif self._owns_pool and self._pool is not None:
+                self._pool.close()
 
     def __enter__(self) -> PostgresLedger:
         return self

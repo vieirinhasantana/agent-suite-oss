@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-suite-oss"
-version = "0.2.0"
-description = "Open-core shared platform libraries for AI agents (MCP + A2A + AP2 + Post-Quantum ML-DSA-65 + Ledger + x402)"
+version = "0.3.0"
+description = "Open-core shared platform libraries for AI agents (MCP + A2A + AP2 + Post-Quantum ML-DSA-65 + Ledger + x402 + Observability)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -36,6 +36,10 @@ dependencies = [
 postgres = [
   "psycopg2-binary>=2.9",
 ]
+async-postgres = [
+  "psycopg>=3.2",
+  "psycopg-pool>=3.2",
+]
 
 [project.urls]
 Homepage = "https://github.com/vieirinhasantana/agent-suite-oss"
@@ -44,6 +48,7 @@ Issues = "https://github.com/vieirinhasantana/agent-suite-oss/issues"
 
 [dependency-groups]
 dev = [
+  "mypy>=1.11",
   "pytest>=8.0",
   "pytest-asyncio>=0.24",
   "ruff>=0.6",
@@ -57,6 +62,7 @@ packages = [
   "packages/core-auth/src/core_auth",
   "packages/core-ledger/src/core_ledger",
   "packages/core-mcp/src/core_mcp",
+  "packages/core-observability/src/core_observability",
   "packages/core-x402/src/core_x402",
 ]
 
@@ -91,3 +97,32 @@ select = ["E", "W", "F", "I", "N", "UP", "B", "SIM", "C90"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 12
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+explicit_package_bases = true
+files = [
+  "src",
+  "packages/core-a2a/src",
+  "packages/core-ap2/src",
+  "packages/core-auth/src",
+  "packages/core-ledger/src",
+  "packages/core-mcp/src",
+  "packages/core-observability/src",
+  "packages/core-x402/src",
+]
+mypy_path = [
+  "src",
+  "packages/core-a2a/src",
+  "packages/core-ap2/src",
+  "packages/core-auth/src",
+  "packages/core-ledger/src",
+  "packages/core-mcp/src",
+  "packages/core-observability/src",
+  "packages/core-x402/src",
+]
+
+[[tool.mypy.overrides]]
+module = ["psycopg.*", "psycopg2.*", "psycopg_pool.*"]
+ignore_missing_imports = true

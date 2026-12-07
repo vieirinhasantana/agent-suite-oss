@@ -1,14 +1,14 @@
-"""Pure out-of-band authentication domain rules for MCP tools."""
+"""Pure out-of-band authentication domain rules and OAuth 2.1 metadata for MCP tools."""
 
 from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 FORBIDDEN_AUTH_ARG_NAMES: frozenset[str] = frozenset(
     {
@@ -23,13 +23,28 @@ FORBIDDEN_AUTH_ARG_NAMES: frozenset[str] = frozenset(
 
 
 class MCPAuthContext(BaseModel):
-    """Caller identity resolved from environment (stdio) or HTTP headers."""
+    """Caller identity resolved from environment (stdio), HTTP headers, or token verifier."""
 
     agent_id: str | None = None
     org_id: str | None = None
     api_key: str | None = None
     bearer_token: str | None = None
     transport: Literal["stdio", "streamable-http"] = "stdio"
+    authenticated: bool = False
+    subject: str | None = None
+    issuer: str | None = None
+    scopes: tuple[str, ...] = ()
+    claims: dict[str, Any] = Field(default_factory=dict)
+
+
+class OAuthProtectedResourceMetadata(BaseModel):
+    """RFC 9728 OAuth 2.1 Protected Resource Metadata document."""
+
+    resource: str
+    authorization_servers: list[str]
+    scopes_supported: list[str] = Field(default_factory=list)
+    bearer_methods_supported: list[str] = Field(default_factory=lambda: ["header"])
+    resource_documentation: str | None = None
 
 
 current_auth_context: ContextVar[MCPAuthContext | None] = ContextVar(
@@ -42,19 +57,38 @@ def get_current_auth() -> MCPAuthContext | None:
     return current_auth_context.get()
 
 
+def has_required_scopes(
+    ctx: MCPAuthContext | None, required_scopes: Sequence[str]
+) -> bool:
+    """Return True when required_scopes is empty or fully satisfied by ctx.scopes."""
+    if not required_scopes:
+        return True
+    if ctx is None:
+        return False
+    return set(required_scopes).issubset(set(ctx.scopes))
+
+
 def resolve_auth_from_env(prefix: str = "AGENT_SUITE_") -> MCPAuthContext:
     """Resolve auth context from process environment variables for stdio transport."""
+    raw_scopes = os.environ.get(f"{prefix}SCOPES", "")
+    scopes = tuple(s for s in raw_scopes.split() if s)
+    agent_id = os.environ.get(f"{prefix}AGENT_ID") or None
+    api_key = os.environ.get(f"{prefix}API_KEY") or None
+    bearer_token = os.environ.get(f"{prefix}BEARER_TOKEN") or None
     return MCPAuthContext(
-        agent_id=os.environ.get(f"{prefix}AGENT_ID") or None,
+        agent_id=agent_id,
         org_id=os.environ.get(f"{prefix}ORG_ID") or None,
-        api_key=os.environ.get(f"{prefix}API_KEY") or None,
-        bearer_token=os.environ.get(f"{prefix}BEARER_TOKEN") or None,
+        api_key=api_key,
+        bearer_token=bearer_token,
         transport="stdio",
+        authenticated=bool(api_key or bearer_token),
+        subject=agent_id,
+        scopes=scopes,
     )
 
 
 def resolve_auth_from_headers(headers: Mapping[str, str]) -> MCPAuthContext:
-    """Resolve auth context from HTTP headers (case-insensitive) for Streamable HTTP."""
+    """Resolve unverified auth hints from HTTP headers for legacy dev Streamable HTTP."""
     normalized = {k.lower(): v for k, v in headers.items()}
     auth_header = normalized.get("authorization", "")
     bearer: str | None = None

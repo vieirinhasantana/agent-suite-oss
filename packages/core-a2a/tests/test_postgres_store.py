@@ -43,6 +43,11 @@ class _FakePgCursor:
         row = self._cur.fetchone()
         return dict(row) if row is not None else None
 
+    def fetchall(self) -> list[dict[str, Any]]:
+        if self._cur is None:
+            return []
+        return [dict(r) for r in self._cur.fetchall()]
+
 
 class _FakePgConnection:
     def __init__(self) -> None:
@@ -96,3 +101,85 @@ def test_postgres_task_store_crud_and_idempotency() -> None:
     with pytest.raises(TaskNotFoundError):
         store.get("missing-task")
     store.close()
+
+
+
+class _FakeAsyncTaskCursor:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._cur: sqlite3.Cursor | None = None
+        self.rowcount = 0
+
+    async def __aenter__(self) -> _FakeAsyncTaskCursor:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        if self._cur is not None:
+            self._cur.close()
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        import re
+
+        translated = sql.replace("%s", "?")
+        translated = re.sub(
+            r"INSERT INTO a2a_tasks\b", "INSERT OR IGNORE INTO a2a_tasks", translated
+        )
+        translated = translated.replace("ON CONFLICT(idempotency_key) DO NOTHING", "")
+        self._cur = self._conn.execute(translated, params)
+        self.rowcount = self._cur.rowcount
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        if self._cur is None:
+            return None
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        if self._cur is None:
+            return []
+        return [dict(r) for r in self._cur.fetchall()]
+
+
+class _FakeAsyncTaskConn:
+    def __init__(self) -> None:
+        self._sqlite = sqlite3.connect(
+            ":memory:", isolation_level=None, check_same_thread=False
+        )
+        self._sqlite.row_factory = sqlite3.Row
+
+    def cursor(self) -> _FakeAsyncTaskCursor:
+        return _FakeAsyncTaskCursor(self._sqlite)
+
+    async def close(self) -> None:
+        self._sqlite.close()
+
+
+async def test_async_postgres_task_store_atomic_idempotency_and_a2a_integration() -> None:
+    from core_a2a import A2AServer, AsyncPostgresTaskStore, AsyncTaskStore, TaskEnvelope
+
+    store = AsyncPostgresTaskStore(conn=_FakeAsyncTaskConn())
+    assert isinstance(store, AsyncTaskStore)
+    a2a = A2AServer(
+        name="AsyncStoreAgent",
+        description="A2A powered by native AsyncPostgresTaskStore",
+        url="https://example.local/a2a",
+        store=store,
+    )
+    calls = 0
+
+    @a2a.skill(id="count", name="Count", description="Counts executions", require_idempotency=True)
+    async def count_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"calls": calls}
+
+    r1 = await a2a.submit_task(
+        TaskEnvelope(caller_agent_id="a1", skill_id="count", idempotency_key="idem-async-1")
+    )
+    r2 = await a2a.submit_task(
+        TaskEnvelope(caller_agent_id="a1", skill_id="count", idempotency_key="idem-async-1")
+    )
+    assert r1.task_id == r2.task_id
+    assert calls == 1
+    assert (await a2a.get_task_async(r1.task_id)).state == TaskState.COMPLETED
+    await a2a.aclose()

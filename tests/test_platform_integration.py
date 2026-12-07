@@ -42,6 +42,7 @@ def test_core_packages_have_no_product_coupling() -> None:
         "core_ledger",
         "core_a2a",
         "core_mcp",
+        "core_observability",
         "core_x402",
         "cryptography",
         "pydantic",
@@ -246,14 +247,17 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_auth,
         core_ledger,
         core_mcp,
+        core_observability,
         core_x402,
     )
 
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.3.0"
     assert hasattr(core_auth, "MLDSAKeyPair")
+    assert hasattr(core_auth, "KeyRing")
     assert not hasattr(core_auth, "Ed25519KeyPair")
     assert hasattr(core_ap2, "sign_mandate")
-    assert hasattr(core_ledger, "SQLiteLedger")
-    assert hasattr(core_a2a, "A2AServer")
+    assert hasattr(core_ledger, "PostgresConnectionPool")
+    assert hasattr(core_a2a, "A2AClient")
     assert hasattr(core_mcp, "DualTransportMCPServer")
-    assert hasattr(core_x402, "X402Middleware")
+    assert hasattr(core_observability, "ObservabilityMiddleware")
+    assert hasattr(core_x402, "HTTPFacilitatorClient")

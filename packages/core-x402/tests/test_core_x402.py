@@ -136,3 +136,123 @@ async def test_policy_hook_denies_over_budget_without_settling() -> None:
             await client.post("/paid/search", json={"query": "expensive"})
 
     assert spy.settle_calls == 0
+
+
+
+async def test_http_facilitator_strict_nonce_sqlite_replay_and_path_templates(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from datetime import UTC, datetime
+
+    from core_x402 import (
+        HTTPFacilitatorClient,
+        PaymentProof,
+        PaymentSettlementResult,
+        SQLiteX402ReplayStore,
+        create_x402_replay_store,
+    )
+
+    assert isinstance(create_x402_replay_store(tmp_path / "x402_factory.db"), SQLiteX402ReplayStore)
+    replay_store = SQLiteX402ReplayStore(tmp_path / "x402_replay.db")
+
+    # Mock remote HTTP facilitator (/settle and /verify)
+    def fac_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        data = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/settle":
+            return httpx.Response(
+                200,
+                json={
+                    "scheme": data["scheme"],
+                    "network": data["network"],
+                    "asset": data["asset"],
+                    "amount_micros": data["amount_micros"],
+                    "pay_to": data["pay_to"],
+                    "payer": "remote-wallet",
+                    "tx_hash": f"0xremote_{data['nonce']}",
+                    "nonce": data["nonce"],
+                    "settled_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        if request.url.path == "/verify":
+            proof = data["proof"]
+            return httpx.Response(
+                200,
+                json=PaymentSettlementResult(
+                    settled=True,
+                    tx_hash=proof["tx_hash"],
+                    network=proof["network"],
+                    asset=proof["asset"],
+                    amount_micros=proof["amount_micros"],
+                    payer=proof["payer"],
+                    settled_at=datetime.now(UTC),
+                ).model_dump(mode="json"),
+            )
+        return httpx.Response(404)
+
+    http_fac = HTTPFacilitatorClient(
+        "https://facilitator.example",
+        api_key="fac-secret",
+        transport=httpx.MockTransport(fac_handler),
+    )
+
+    app = FastAPI()
+    app.add_middleware(
+        X402Middleware,
+        routes=[
+            X402RoutePrice(
+                path="/items/{item_id}",
+                method="POST",
+                amount_micros=25_000,
+                pay_to="merchant-wallet",
+            ),
+            X402RoutePrice(
+                path="/metered/*",
+                method="GET",
+                amount_micros=10_000,
+                pay_to="merchant-wallet",
+            ),
+        ],
+        verifier=http_fac,
+        replay_store=replay_store,
+        strict_nonce=True,
+    )
+
+    @app.post("/items/{item_id}")
+    async def buy_item(item_id: str) -> dict[str, str]:
+        return {"item_id": item_id}
+
+    @app.get("/metered/{rest:path}")
+    async def metered_get(rest: str) -> dict[str, str]:
+        return {"rest": rest}
+
+    transport = httpx.ASGITransport(app=app)
+    async with X402Client(settler=http_fac, transport=transport, base_url="http://testserver") as c:
+        res1 = await c.post("/items/widget-42")
+        assert res1.paid is True
+        assert res1.response.status_code == 200
+        assert res1.response.json() == {"item_id": "widget-42"}
+
+        res2 = await c.get("/metered/v1/stream")
+        assert res2.paid is True
+        assert res2.response.status_code == 200
+        assert res2.response.json() == {"rest": "v1/stream"}
+
+    # Fabricated nonce must be rejected under strict_nonce=True
+    forged = PaymentProof(
+        scheme="exact",
+        network="base-sepolia",
+        asset="USDC",
+        amount_micros=25_000,
+        pay_to="merchant-wallet",
+        payer="attacker",
+        tx_hash="0xforged_1",
+        nonce="not-issued-by-server",
+        settled_at=datetime.now(UTC),
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as raw:
+        rej = await raw.post(
+            "/items/widget-42",
+            headers={HEADER_PAYMENT: encode_header_payload(forged)},
+        )
+        assert rej.status_code == 402
+    replay_store.close()

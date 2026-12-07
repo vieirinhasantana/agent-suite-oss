@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -80,7 +81,7 @@ def canonical_hash(data: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def row_to_reservation(row: sqlite3.Row) -> Reservation:
+def row_to_reservation(row: sqlite3.Row | Mapping[str, Any]) -> Reservation:
     """Map a SQLite reservations row to a Reservation domain model."""
     return Reservation(
         id=row["id"],
@@ -98,7 +99,7 @@ def row_to_reservation(row: sqlite3.Row) -> Reservation:
     )
 
 
-def row_to_transaction(row: sqlite3.Row) -> Transaction:
+def row_to_transaction(row: sqlite3.Row | Mapping[str, Any]) -> Transaction:
     """Map a SQLite transactions row to a Transaction domain model."""
     return Transaction(
         id=row["id"],

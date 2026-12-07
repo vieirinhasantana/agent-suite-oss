@@ -46,12 +46,13 @@ uv add agent-suite-oss
 
 | Module | Purpose |
 | :--- | :--- |
-| `core_mcp` | `DualTransportMCPServer` (`stdio` + Streamable HTTP), out-of-band auth context, `create_dual_protocol_app` |
-| `core_a2a` | `A2AServer`, RFC 9562 `uuid7`, `AgentCard`, `InMemoryTaskStore` / `SQLiteTaskStore`, `WebhookDispatcher` |
-| `core_auth` | `MLDSAKeyPair`, `sign_jwt` / `verify_jwt` (`ML-DSA-65`), `TrustAttestationPayload` signing & verification |
-| `core_ap2` | `AP2MandatePayload`, `sign_mandate` / `verify_mandate`, `create_intent_mandate` -> `create_cart_mandate` -> `create_payment_mandate` |
-| `core_ledger` | `SQLiteLedger`, `to_micros` / `from_micros`, atomic `reserve` / `settle` / `release`, receipts & CSV export |
-| `core_x402` | `X402Middleware`, `X402Client`, `MaxAmountPolicyHook`, `InMemoryFacilitator`, base64 header codecs |
+| `core_mcp` | `DualTransportMCPServer` (`stdio` + Streamable HTTP), OAuth 2.1 RFC 9728 metadata, `TokenVerifier` (`MLDSAJWTVerifier` / `OAuth2IntrospectionVerifier`), scoped tools, `create_dual_protocol_app` |
+| `core_a2a` | `A2AServer`, `A2AClient`, RFC 9562 `uuid7`, `AgentCard`, async tasks + SSE streaming, Bearer auth, memory/SQLite/PostgreSQL & native async `AsyncPostgresTaskStore`, signed anti-DNS-rebinding `WebhookDispatcher` |
+| `core_auth` | `MLDSAKeyPair`, `KeyRing` / `/.well-known/jwks.json`, `sign_jwt` / `verify_jwt` (`ML-DSA-65`, `aud`/`jti`), persistent `RevocationStore`, `TrustAttestationPayload` |
+| `core_ap2` | `AP2MandatePayload`, `sign_mandate` / `verify_mandate` (key rotation + revocation), `create_intent_mandate` -> `create_cart_mandate` -> `create_payment_mandate` |
+| `core_ledger` | `SQLiteLedger`, `PostgresLedger` + `PostgresConnectionPool` & native async `AsyncPostgresLedger` (`[async-postgres]`), schema migrations, `to_micros` / `from_micros`, atomic `reserve` / `settle` / `release` / `expire_stale_reservations`, CSV export |
+| `core_x402` | `X402Middleware` (path templates & strict nonce), `X402Client`, `HTTPFacilitatorClient`, persistent `X402ReplayStore`, `MaxAmountPolicyHook`, `InMemoryFacilitator` |
+| `core_observability` | `ObservabilityMiddleware`, W3C `traceparent` + `x-correlation-id` propagation, `JsonLogFormatter`, zero-hard-dep OpenTelemetry `start_span` |
 
 ---
 

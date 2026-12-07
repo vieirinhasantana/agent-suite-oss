@@ -6,7 +6,12 @@ from fastapi import APIRouter
 
 from core_a2a.application.engine import A2ATaskEngine
 from core_a2a.domain.models import AgentCapabilities
-from core_a2a.domain.ports import TaskStore, TaskWebhookDispatcher
+from core_a2a.domain.ports import (
+    A2ATokenVerifier,
+    AsyncTaskStore,
+    TaskStore,
+    TaskWebhookDispatcher,
+)
 from core_a2a.infrastructure.memory_store import InMemoryTaskStore
 from core_a2a.infrastructure.webhooks import WebhookDispatcher
 from core_a2a.interfaces.router import build_a2a_router
@@ -25,8 +30,10 @@ class A2AServer(A2ATaskEngine):
         auth_schemes: list[str] | None = None,
         capabilities: AgentCapabilities | None = None,
         trust_attestation: str | None = None,
-        store: TaskStore | None = None,
+        store: TaskStore | AsyncTaskStore | None = None,
         webhook_dispatcher: TaskWebhookDispatcher | None = None,
+        auth_verifier: A2ATokenVerifier | None = None,
+        require_auth: bool = False,
     ) -> None:
         super().__init__(
             name=name,
@@ -39,7 +46,13 @@ class A2AServer(A2ATaskEngine):
             store=store or InMemoryTaskStore(),
             webhook_dispatcher=webhook_dispatcher or WebhookDispatcher(),
         )
+        self.auth_verifier = auth_verifier
+        self.require_auth = require_auth
 
     def create_router(self) -> APIRouter:
-        """Build a FastAPI APIRouter exposing Agent Card and task endpoints."""
-        return build_a2a_router(self)
+        """Build a FastAPI APIRouter exposing Agent Card, task endpoints, and SSE events."""
+        return build_a2a_router(
+            self,
+            auth_verifier=self.auth_verifier,
+            require_auth=self.require_auth,
+        )

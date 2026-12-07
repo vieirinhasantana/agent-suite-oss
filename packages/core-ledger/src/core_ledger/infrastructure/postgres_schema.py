@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from core_ledger.infrastructure.migrations import Migration, apply_postgres_migrations
+
 POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS reservations (
@@ -55,12 +57,18 @@ POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+POSTGRES_LEDGER_MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="initial_ledger_schema",
+        statements=POSTGRES_SCHEMA_STATEMENTS,
+    ),
+)
+
 
 def init_postgres_schema(conn: Any) -> None:
-    """Create ledger tables and indexes idempotently in PostgreSQL."""
-    with conn.cursor() as cur:
-        for stmt in POSTGRES_SCHEMA_STATEMENTS:
-            cur.execute(stmt)
+    """Create ledger tables and indexes idempotently in PostgreSQL via migrations."""
+    apply_postgres_migrations(conn, POSTGRES_LEDGER_MIGRATIONS)
 
 
 def pg_fetchone(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any | None:
@@ -81,3 +89,10 @@ def pg_execute(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> None:
     """Execute a parameterized PostgreSQL statement."""
     with conn.cursor() as cur:
         cur.execute(sql, params)
+
+
+def pg_execute_rowcount(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
+    """Execute a parameterized PostgreSQL statement and return affected row count."""
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        return int(cur.rowcount or 0)

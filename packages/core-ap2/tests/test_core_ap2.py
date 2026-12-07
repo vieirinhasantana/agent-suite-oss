@@ -100,3 +100,46 @@ def test_ap2_intent_cart_payment_chaining_and_cap_enforcement() -> None:
 
     with pytest.raises(ValueError, match="does not match parent currency"):
         create_payment_mandate(cart, max_amount_micros=10_000_000, currency="BRL")
+
+
+
+def test_ap2_keyring_audience_and_revocation(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from core_auth import KeyRing, SQLiteRevocationStore
+
+    kp1 = MLDSAKeyPair.generate()
+    ring = KeyRing(active=kp1)
+    kp2 = ring.rotate()
+    now = datetime.now(UTC)
+
+    payload = AP2MandatePayload(
+        mandate_id="mandate-rot-1",
+        mandate_type=MandateType.PAYMENT,
+        agent_id="agent-rot",
+        max_amount_micros=25_000_000,
+        currency="USD",
+        issued_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    signed = sign_mandate(payload, kp1, audience="perkfold-checkout")
+    assert signed.kid == kp1.key_id
+
+    verified = verify_mandate(
+        signed.jwt,
+        ring,
+        expected_type=MandateType.PAYMENT,
+        expected_audience="perkfold-checkout",
+    )
+    assert verified.mandate_id == "mandate-rot-1"
+    assert ring.active.key_id == kp2.key_id
+
+    with pytest.raises(AuthVerificationError, match="Expected audience"):
+        verify_mandate(signed.jwt, ring, expected_audience="wrong-aud")
+
+    with pytest.raises(AuthVerificationError, match="revoked"):
+        verify_mandate(signed.jwt, ring, revoked_ids={"mandate-rot-1"})
+
+    rev_store = SQLiteRevocationStore(tmp_path / "mandate_rev.db")
+    rev_store.revoke("mandate-rot-1", reason="user canceled")
+    with pytest.raises(AuthVerificationError, match="revoked"):
+        verify_mandate(signed.jwt, ring, revocation_store=rev_store)
+    rev_store.close()

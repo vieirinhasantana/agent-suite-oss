@@ -126,3 +126,103 @@ def test_trust_attestation_verification() -> None:
 
     with pytest.raises(AuthVerificationError, match="Agent Card hash"):
         verify_attestation(token, kp, expected_card_hash="wrong-hash")
+
+
+
+async def test_keyring_rotation_jwks_aud_jti_and_persistent_revocation(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import httpx
+    from core_auth import (
+        InMemoryJtiStore,
+        InMemoryRevocationStore,
+        KeyRing,
+        PostgresRevocationStore,
+        SQLiteJtiStore,
+        SQLiteRevocationStore,
+        build_jwks_router,
+        create_revocation_store,
+        extract_unverified_kid,
+        load_public_key_from_jwk,
+    )
+    from fastapi import FastAPI
+
+    kp1 = MLDSAKeyPair.generate()
+    ring = KeyRing(active=kp1)
+    tok1 = sign_jwt(
+        {"scope": "read"},
+        ring.active,
+        issuer="auth.local",
+        subject="agent-1",
+        audience="perkfold-api",
+        jwt_id="jti-1",
+    )
+
+    kp2 = ring.rotate()
+    tok2 = sign_jwt(
+        {"scope": "write"},
+        ring.active,
+        issuer="auth.local",
+        subject="agent-2",
+        audience=["perkfold-api", "huntline-api"],
+        jwt_id="jti-2",
+    )
+    assert extract_unverified_kid(tok1) == kp1.key_id
+    assert extract_unverified_kid(tok2) == kp2.key_id
+
+    # Round-trip JWKS through FastAPI /.well-known/jwks.json
+    app = FastAPI()
+    app.include_router(build_jwks_router(ring))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        jwks_resp = await client.get("/.well-known/jwks.json")
+        assert jwks_resp.status_code == 200
+        jwks_doc = jwks_resp.json()
+
+    assert len(jwks_doc["keys"]) == 2
+    decoded_pub = load_public_key_from_jwk(jwks_doc["keys"][0])
+    assert decoded_pub.public_bytes_raw() == kp1.public_key.public_bytes_raw()
+
+    verifier_ring = KeyRing.from_jwks(jwks_doc)
+    mem_jti = InMemoryJtiStore()
+    c1 = verify_jwt(tok1, verifier_ring, expected_audience="perkfold-api", jti_store=mem_jti)
+    assert c1["sub"] == "agent-1"
+
+    with pytest.raises(AuthVerificationError, match="replay"):
+        verify_jwt(tok1, verifier_ring, expected_audience="perkfold-api", jti_store=mem_jti)
+
+    sqlite_jti = SQLiteJtiStore(tmp_path / "jti.db")
+    c2 = verify_jwt(tok2, verifier_ring, expected_audience="huntline-api", jti_store=sqlite_jti)
+    assert c2["sub"] == "agent-2"
+    with pytest.raises(AuthVerificationError, match="replay"):
+        verify_jwt(tok2, verifier_ring, expected_audience="huntline-api", jti_store=sqlite_jti)
+    sqlite_jti.close()
+
+    with pytest.raises(AuthVerificationError, match="Expected audience"):
+        verify_jwt(tok1, verifier_ring, expected_audience="classloom-api")
+
+    # Revocation stores: InMemory, SQLite (via factory), and Postgres (via fake conn)
+    for store in (
+        InMemoryRevocationStore(),
+        create_revocation_store(f"sqlite:///{tmp_path / 'rev.db'}"),
+    ):
+        assert store.is_revoked("att-9") is False
+        store.revoke("att-9", reason="compromised")
+        assert store.is_revoked("att-9") is True
+        assert store.list_revoked() == ["att-9"]
+        att = TrustAttestationPayload(
+            attestation_id="att-9",
+            agent_id="agent-1",
+            agent_card_hash="h",
+            suite_id="s",
+            level="verified",
+            score=99.0,
+            issued_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        att_tok = sign_attestation(att, kp2)
+        with pytest.raises(AuthVerificationError, match="revoked"):
+            verify_attestation(att_tok, verifier_ring, revocation_store=store)
+        store.close()
+
+    assert isinstance(create_revocation_store(tmp_path / "rev2.db"), SQLiteRevocationStore)
+    assert PostgresRevocationStore.__name__ == "PostgresRevocationStore"

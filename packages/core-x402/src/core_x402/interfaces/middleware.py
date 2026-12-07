@@ -1,9 +1,12 @@
-"""Pure ASGI HTTP 402 Payment Required middleware."""
+"""Pure ASGI HTTP 402 Payment Required middleware with pattern matching & replay store."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -18,11 +21,11 @@ from core_x402.domain.models import (
     decode_header_payload,
     encode_header_payload,
 )
-from core_x402.domain.ports import PaymentVerifier
+from core_x402.domain.ports import PaymentVerifier, X402ReplayStore
 
 
 class X402RoutePrice(BaseModel):
-    """Pricing rule protecting a specific HTTP method and path."""
+    """Pricing rule protecting a specific HTTP method and exact/template/wildcard path."""
 
     path: str
     method: str = "POST"
@@ -31,6 +34,23 @@ class X402RoutePrice(BaseModel):
     asset: str = "USDC"
     network: str = "base-sepolia"
     description: str = ""
+
+
+def _compile_route_pattern(path_pattern: str) -> re.Pattern[str]:
+    """Compile exact paths, {param} templates, or trailing * wildcards into a regex."""
+    tokens = re.split(r"(\{[^/]+\}|\*)", path_pattern)
+    regex_parts = ["^"]
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok == "*":
+            regex_parts.append(".*")
+        elif tok.startswith("{") and tok.endswith("}"):
+            regex_parts.append("[^/]+")
+        else:
+            regex_parts.append(re.escape(tok))
+    regex_parts.append("$")
+    return re.compile("".join(regex_parts))
 
 
 class X402Middleware:
@@ -42,17 +62,38 @@ class X402Middleware:
         *,
         routes: Sequence[X402RoutePrice],
         verifier: PaymentVerifier,
+        replay_store: X402ReplayStore | None = None,
+        strict_nonce: bool = False,
+        challenge_ttl_seconds: int = 300,
     ) -> None:
         self.app = app
         self.verifier = verifier
-        self._route_map: dict[tuple[str, str], X402RoutePrice] = {
-            (r.method.upper(), r.path): r for r in routes
-        }
+        self._replay_store = replay_store
+        self._strict_nonce = strict_nonce
+        self._challenge_ttl_seconds = challenge_ttl_seconds
+        self._routes: list[tuple[str, re.Pattern[str], X402RoutePrice]] = [
+            (r.method.upper(), _compile_route_pattern(r.path), r) for r in routes
+        ]
 
-    @staticmethod
+    def _match_route(self, method: str, path: str) -> X402RoutePrice | None:
+        for rule_method, regex, rule in self._routes:
+            if rule_method == method and regex.match(path):
+                return rule
+        return None
+
     async def _send_402(
-        send: Send, requirement: PaymentRequirement, detail: str
+        self, send: Send, requirement: PaymentRequirement, detail: str
     ) -> None:
+        if self._replay_store is not None:
+            exp = datetime.now(UTC) + timedelta(seconds=self._challenge_ttl_seconds)
+            await asyncio.to_thread(
+                self._replay_store.issue_challenge,
+                requirement.nonce,
+                resource=requirement.resource,
+                amount_micros=requirement.amount_micros,
+                expires_at=exp,
+            )
+
         encoded = encode_header_payload(requirement)
         body = json.dumps(
             {
@@ -76,7 +117,7 @@ class X402Middleware:
 
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
-        rule = self._route_map.get((method, path))
+        rule = self._match_route(method, path)
         if rule is None:
             await self.app(scope, receive, send)
             return
@@ -104,6 +145,19 @@ class X402Middleware:
         except X402PaymentFailedError as exc:
             await self._send_402(send, challenge, str(exc))
             return
+
+        if self._replay_store is not None:
+            consumed = await asyncio.to_thread(
+                self._replay_store.consume_payment,
+                tx_hash=proof.tx_hash,
+                nonce=proof.nonce,
+                require_issued_nonce=self._strict_nonce,
+            )
+            if not consumed:
+                await self._send_402(
+                    send, challenge, "Unknown, expired, or already replayed payment nonce"
+                )
+                return
 
         verify_req = challenge.model_copy(update={"nonce": proof.nonce})
         settlement = await self.verifier.verify(proof, verify_req)

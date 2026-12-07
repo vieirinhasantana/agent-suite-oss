@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
+
 from core_auth import (
     AuthVerificationError,
+    KeyResolverInput,
     MLDSAKeyPair,
-    PublicKeyInput,
+    RevocationStore,
     sign_jwt,
     verify_jwt,
 )
@@ -18,6 +21,7 @@ def sign_mandate(
     keypair: MLDSAKeyPair,
     *,
     issuer: str = "agent-suite-oss",
+    audience: str | Sequence[str] | None = None,
 ) -> SignedMandate:
     """Sign an AP2 mandate payload with the given ML-DSA-65 keypair."""
     digest = payload.mandate_hash()
@@ -33,6 +37,7 @@ def sign_mandate(
         keypair,
         issuer=issuer,
         subject=payload.agent_id,
+        audience=audience,
         headers={"typ": "ap2+jwt"},
     )
     return SignedMandate(
@@ -45,15 +50,23 @@ def sign_mandate(
 
 def verify_mandate(
     token: str,
-    public_key: PublicKeyInput,
+    public_key: KeyResolverInput,
     *,
     expected_type: MandateType | None = None,
     expected_agent_id: str | None = None,
     expected_issuer: str | None = None,
+    expected_audience: str | Sequence[str] | None = None,
     expected_parent_hash: str | None = None,
+    revoked_ids: Collection[str] | None = None,
+    revocation_store: RevocationStore | None = None,
 ) -> AP2MandatePayload:
     """Verify an AP2 mandate JWT, validate hash integrity, and return its payload."""
-    claims = verify_jwt(token, public_key, expected_issuer=expected_issuer)
+    claims = verify_jwt(
+        token,
+        public_key,
+        expected_issuer=expected_issuer,
+        expected_audience=expected_audience,
+    )
     raw_mandate = claims.get("mandate")
     if not isinstance(raw_mandate, dict):
         raise AuthVerificationError("Mandate claim missing or malformed")
@@ -62,6 +75,10 @@ def verify_mandate(
     except Exception as exc:
         raise AuthVerificationError(f"Invalid mandate payload: {exc}") from exc
 
+    if (revoked_ids is not None and payload.mandate_id in revoked_ids) or (
+        revocation_store is not None and revocation_store.is_revoked(payload.mandate_id)
+    ):
+        raise AuthVerificationError(f"Mandate {payload.mandate_id!r} has been revoked")
     if claims.get("mandate_hash") != payload.mandate_hash():
         raise AuthVerificationError("Mandate hash mismatch")
     if expected_type is not None and payload.mandate_type != expected_type:

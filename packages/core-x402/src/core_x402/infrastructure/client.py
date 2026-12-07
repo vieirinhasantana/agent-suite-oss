@@ -1,11 +1,13 @@
-"""Async httpx client that transparently handles HTTP 402 Payment Required challenges."""
+"""Async httpx client handling HTTP 402 challenges with W3C trace propagation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Any
 
 import httpx
+from core_observability import trace_headers
 
 from core_x402.domain.exceptions import X402PaymentFailedError
 from core_x402.domain.models import (
@@ -17,6 +19,13 @@ from core_x402.domain.models import (
     encode_header_payload,
 )
 from core_x402.domain.ports import PaymentPolicyHook, PaymentSettler
+
+
+def _with_trace_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    merged = trace_headers()
+    if headers:
+        merged.update({str(k): str(v) for k, v in headers.items()})
+    return merged
 
 
 @dataclass(slots=True)
@@ -56,13 +65,19 @@ class X402Client:
             await self._client.__aenter__()
         return self
 
-    async def __aexit__(self, *args: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if self._owns_client:
-            await self._client.__aexit__(*args)
+            await self._client.__aexit__(exc_type, exc_val, exc_tb)
 
     async def request(self, method: str, url: str, **kwargs: Any) -> X402Response:
         """Send an HTTP request and settle a 402 challenge if authorized by policy_hook."""
-        initial = await self._client.request(method, url, **kwargs)
+        base_headers = _with_trace_headers(kwargs.pop("headers", None))
+        initial = await self._client.request(method, url, headers=base_headers, **kwargs)
         if initial.status_code != 402:
             return X402Response(response=initial, paid=False)
 
@@ -78,7 +93,7 @@ class X402Client:
 
         proof = await self._settler.settle(requirement)
 
-        retry_headers = dict(kwargs.pop("headers", None) or {})
+        retry_headers = dict(base_headers)
         retry_headers[HEADER_PAYMENT] = encode_header_payload(proof)
         retried = await self._client.request(method, url, headers=retry_headers, **kwargs)
         return X402Response(

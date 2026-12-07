@@ -16,16 +16,32 @@ from core_x402.domain.models import (
     encode_header_payload,
 )
 from core_x402.domain.policies import MaxAmountPolicyHook
-from core_x402.domain.ports import PaymentPolicyHook, PaymentSettler, PaymentVerifier
+from core_x402.domain.ports import (
+    PaymentPolicyHook,
+    PaymentSettler,
+    PaymentVerifier,
+    X402ReplayStore,
+)
 from core_x402.infrastructure.client import X402Client, X402Response
-from core_x402.infrastructure.facilitator import InMemoryFacilitator
+from core_x402.infrastructure.facilitator import (
+    HTTPFacilitatorClient,
+    InMemoryFacilitator,
+)
+from core_x402.infrastructure.replay_store import (
+    InMemoryX402ReplayStore,
+    PostgresX402ReplayStore,
+    SQLiteX402ReplayStore,
+    create_x402_replay_store,
+)
 from core_x402.interfaces.middleware import X402Middleware, X402RoutePrice
 
 __all__ = [
     "HEADER_PAYMENT",
     "HEADER_PAYMENT_REQUIRED",
     "HEADER_PAYMENT_RESPONSE",
+    "HTTPFacilitatorClient",
     "InMemoryFacilitator",
+    "InMemoryX402ReplayStore",
     "MaxAmountPolicyHook",
     "PaymentPolicyHook",
     "PaymentProof",
@@ -33,13 +49,17 @@ __all__ = [
     "PaymentSettlementResult",
     "PaymentSettler",
     "PaymentVerifier",
+    "PostgresX402ReplayStore",
+    "SQLiteX402ReplayStore",
     "X402Client",
     "X402Error",
     "X402Middleware",
     "X402PaymentFailedError",
     "X402PolicyDeniedError",
+    "X402ReplayStore",
     "X402Response",
     "X402RoutePrice",
+    "create_x402_replay_store",
     "decode_header_payload",
     "encode_header_payload",
 ]
