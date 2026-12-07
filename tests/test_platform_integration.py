@@ -11,7 +11,7 @@ import httpx
 from core_a2a import A2AServer, TaskEnvelope, TaskRecord, TaskState
 from core_ap2 import AP2MandatePayload, MandateType, sign_mandate, verify_mandate
 from core_auth import (
-    Ed25519KeyPair,
+    MLDSAKeyPair,
     TrustAttestationPayload,
     canonical_sha256,
     sign_attestation,
@@ -44,16 +44,17 @@ def test_core_packages_have_no_product_coupling() -> None:
         "core_mcp",
         "core_x402",
         "cryptography",
-        "jwt",
         "pydantic",
         "fastapi",
         "starlette",
         "httpx",
         "mcp",
+        "psycopg",
+        "psycopg2",
     }
     checked_files = 0
 
-    for py_file in packages_dir.glob("*/src/*/*.py"):
+    for py_file in packages_dir.glob("*/src/**/*.py"):
         checked_files += 1
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -69,7 +70,7 @@ def test_core_packages_have_no_product_coupling() -> None:
 
 
 async def test_end_to_end_dual_protocol_auth_x402_and_ledger() -> None:
-    issuer_keys = Ed25519KeyPair.generate()
+    issuer_keys = MLDSAKeyPair.generate()
     facilitator = InMemoryFacilitator(payer_address="buyer-local-wallet")
     ledger = SQLiteLedger(":memory:")
     price_micros = to_micros("0.05")
@@ -92,7 +93,7 @@ async def test_end_to_end_dual_protocol_auth_x402_and_ledger() -> None:
     @a2a.skill(
         id="paid-lookup",
         name="Paid Lookup",
-        description="Performs a paid lookup verified by Ed25519 mandate + ledger reservation.",
+        description="Performs a paid lookup verified by ML-DSA-65 mandate + ledger reservation.",
         require_idempotency=True,
     )
     async def paid_lookup(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
@@ -248,8 +249,9 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_x402,
     )
 
-    assert __version__ == "0.1.0"
-    assert hasattr(core_auth, "Ed25519KeyPair")
+    assert __version__ == "0.2.0"
+    assert hasattr(core_auth, "MLDSAKeyPair")
+    assert not hasattr(core_auth, "Ed25519KeyPair")
     assert hasattr(core_ap2, "sign_mandate")
     assert hasattr(core_ledger, "SQLiteLedger")
     assert hasattr(core_a2a, "A2AServer")

@@ -7,7 +7,7 @@
 [![PyPI - Python](https://img.shields.io/pypi/pyversions/agent-suite-oss?cacheSeconds=300)](https://pypi.org/project/agent-suite-oss/)
 [![GitHub release](https://img.shields.io/github/v/release/vieirinhasantana/agent-suite-oss?cacheSeconds=300)](https://github.com/vieirinhasantana/agent-suite-oss/releases)
 
-Open-core Python 3.12+ foundation for building **dual-protocol AI agent services** with **MCP** (`stdio` + Streamable HTTP), **A2A** (`Agent Card` + task lifecycle), **AP2 mandates**, **Ed25519 cryptography**, a **decimal-safe SQLite sub-ledger**, and **HTTP 402 (`x402`) payments**.
+Open-core Python 3.12+ foundation for building **dual-protocol AI agent services** with **MCP** (`stdio` + Streamable HTTP), **A2A** (`Agent Card` + task lifecycle), **AP2 mandates**, **post-quantum ML-DSA-65 (FIPS 204) cryptography**, a **decimal-safe SQLite & PostgreSQL sub-ledger**, and **HTTP 402 (`x402`) payments**.
 
 Repository: https://github.com/vieirinhasantana/agent-suite-oss
 
@@ -16,7 +16,7 @@ Repository: https://github.com/vieirinhasantana/agent-suite-oss
 ## Key Features
 
 - **Dual-Protocol by Default (`core_mcp` + `core_a2a`):** Serve Model Context Protocol (`stdio` and Streamable HTTP on `/mcp`) alongside Agent-to-Agent (`GET /.well-known/agent-card.json` and `/a2a/tasks` with UUID v7, `input-required`, cancellation, and webhooks) in one FastAPI app.
-- **Non-Custodial Ed25519 Auth (`core_auth`):** Generate/load Ed25519 keypairs (PEM & RFC 8037 JWK), sign/verify strict `EdDSA` JWTs, and validate verifiable trust attestations with revocation support.
+- **Post-Quantum Auth (`core_auth`):** Generate/load NIST FIPS 204 ML-DSA-65 keypairs (`MLDSAKeyPair`, PEM & AKP JWK), sign/verify strict `ML-DSA-65` compact JWTs, and validate verifiable trust attestations with revocation support.
 - **AP2 Mandate Chaining (`core_ap2`):** Create, chain, sign, and verify `Intent -> Cart -> Payment` mandates while enforcing currency consistency, expiration bounds, and parent cap limits.
 - **Atomic Micro-Unit Ledger (`core_ledger`):** Store amounts as integer micro-units (`1e-6`, rejecting `float` inputs), prevent concurrent overspend via SQLite `BEGIN IMMEDIATE` reservations, enforce idempotency, emit deterministic receipts, and export CSVs.
 - **HTTP 402 Payments (`core_x402`):** Pure ASGI `X402Middleware` and `X402Client` (`httpx`) with pre-payment policy hooks and replay protection.
@@ -44,7 +44,7 @@ uv add agent-suite-oss
 | :--- | :--- |
 | `core_mcp` | `DualTransportMCPServer` (`stdio` + Streamable HTTP), out-of-band auth context, `create_dual_protocol_app` |
 | `core_a2a` | `A2AServer`, RFC 9562 `uuid7`, `AgentCard`, `InMemoryTaskStore` / `SQLiteTaskStore`, `WebhookDispatcher` |
-| `core_auth` | `Ed25519KeyPair`, `sign_jwt` / `verify_jwt` (`EdDSA`), `TrustAttestationPayload` signing & verification |
+| `core_auth` | `MLDSAKeyPair`, `sign_jwt` / `verify_jwt` (`ML-DSA-65`), `TrustAttestationPayload` signing & verification |
 | `core_ap2` | `AP2MandatePayload`, `sign_mandate` / `verify_mandate`, `create_intent_mandate` -> `create_cart_mandate` -> `create_payment_mandate` |
 | `core_ledger` | `SQLiteLedger`, `to_micros` / `from_micros`, atomic `reserve` / `settle` / `release`, receipts & CSV export |
 | `core_x402` | `X402Middleware`, `X402Client`, `MaxAmountPolicyHook`, `InMemoryFacilitator`, base64 header codecs |
@@ -108,7 +108,7 @@ from datetime import UTC, datetime, timedelta
 
 from agent_suite_oss import core_ap2, core_auth, core_ledger
 
-keys = core_auth.Ed25519KeyPair.generate()
+keys = core_auth.MLDSAKeyPair.generate()
 expires = datetime.now(UTC) + timedelta(minutes=30)
 
 intent = core_ap2.create_intent_mandate(
@@ -196,7 +196,7 @@ On the client side, `core_x402.X402Client` intercepts `402 Payment Required`, ru
 ## Security Highlights
 
 - **Out-of-Band MCP Auth:** `DualTransportMCPServer.tool` inspects tool signatures and rejects credential parameter names (`api_key`, `bearer_token`, `authorization`, `access_token`, `secret_key`, `auth_token`) so secrets are resolved only from HTTP headers or environment variables.
-- **Strict JWT Verification:** `verify_jwt` enforces `alg == "EdDSA"` before decoding, preventing algorithm-confusion attacks.
+- **Strict JWT Verification:** `verify_jwt` enforces `alg == "ML-DSA-65"` before decoding, preventing classical and algorithm-confusion attacks.
 - **Webhook SSRF Guard:** `WebhookDispatcher` enforces `http`/`https` schemes and blocks `localhost`, loopback, link-local (`169.254.169.254`), and private IP literals by default.
 - **Float Rejection:** `core_ledger.to_micros` rejects `float` and `bool` values at runtime to eliminate binary floating-point drift.
 

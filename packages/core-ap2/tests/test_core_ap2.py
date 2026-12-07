@@ -12,11 +12,11 @@ from core_ap2 import (
     sign_mandate,
     verify_mandate,
 )
-from core_auth import AuthVerificationError, Ed25519KeyPair
+from core_auth import AuthVerificationError, MLDSAKeyPair
 
 
 def test_ap2_mandates_sign_and_verify() -> None:
-    kp = Ed25519KeyPair.generate()
+    kp = MLDSAKeyPair.generate()
     now = datetime.now(UTC)
     for mtype in (MandateType.INTENT, MandateType.CART, MandateType.PAYMENT):
         payload = AP2MandatePayload(
@@ -43,7 +43,7 @@ def test_ap2_mandates_sign_and_verify() -> None:
 
 
 def test_ap2_mandate_type_mismatch() -> None:
-    kp = Ed25519KeyPair.generate()
+    kp = MLDSAKeyPair.generate()
     now = datetime.now(UTC)
     payload = AP2MandatePayload(
         mandate_id="m-intent",
@@ -60,7 +60,7 @@ def test_ap2_mandate_type_mismatch() -> None:
 
 
 def test_ap2_intent_cart_payment_chaining_and_cap_enforcement() -> None:
-    kp = Ed25519KeyPair.generate()
+    kp = MLDSAKeyPair.generate()
     now = datetime.now(UTC)
     intent = create_intent_mandate(
         agent_id="agent-buyer",

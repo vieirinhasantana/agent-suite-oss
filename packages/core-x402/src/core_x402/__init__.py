@@ -1,27 +1,25 @@
 """agent-suite-core-x402 public API."""
 
-from core_x402.client import X402Client, X402Response
-from core_x402.middleware import X402Middleware, X402RoutePrice
-from core_x402.models import (
+from core_x402.domain.exceptions import (
+    X402Error,
+    X402PaymentFailedError,
+    X402PolicyDeniedError,
+)
+from core_x402.domain.models import (
     HEADER_PAYMENT,
     HEADER_PAYMENT_REQUIRED,
     HEADER_PAYMENT_RESPONSE,
     PaymentProof,
     PaymentRequirement,
     PaymentSettlementResult,
-    X402Error,
-    X402PaymentFailedError,
-    X402PolicyDeniedError,
     decode_header_payload,
     encode_header_payload,
 )
-from core_x402.protocols import (
-    InMemoryFacilitator,
-    MaxAmountPolicyHook,
-    PaymentPolicyHook,
-    PaymentSettler,
-    PaymentVerifier,
-)
+from core_x402.domain.policies import MaxAmountPolicyHook
+from core_x402.domain.ports import PaymentPolicyHook, PaymentSettler, PaymentVerifier
+from core_x402.infrastructure.client import X402Client, X402Response
+from core_x402.infrastructure.facilitator import InMemoryFacilitator
+from core_x402.interfaces.middleware import X402Middleware, X402RoutePrice
 
 __all__ = [
     "HEADER_PAYMENT",
