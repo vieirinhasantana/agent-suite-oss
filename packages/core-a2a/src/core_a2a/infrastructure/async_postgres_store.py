@@ -53,7 +53,9 @@ class AsyncPostgresTaskStore:
             if self._owns_pool and self._pool is not None:
                 await self._pool.open()
             async with self._borrow_conn() as conn:
-                await apply_async_postgres_migrations(conn, _A2A_POSTGRES_MIGRATIONS)
+                await apply_async_postgres_migrations(
+                    conn, _A2A_POSTGRES_MIGRATIONS, scope="core_a2a"
+                )
             self._initialized = True
 
     async def __aenter__(self) -> AsyncPostgresTaskStore:

@@ -68,7 +68,7 @@ POSTGRES_LEDGER_MIGRATIONS: tuple[Migration, ...] = (
 
 def init_postgres_schema(conn: Any) -> None:
     """Create ledger tables and indexes idempotently in PostgreSQL via migrations."""
-    apply_postgres_migrations(conn, POSTGRES_LEDGER_MIGRATIONS)
+    apply_postgres_migrations(conn, POSTGRES_LEDGER_MIGRATIONS, scope="core_ledger")
 
 
 def pg_fetchone(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any | None:

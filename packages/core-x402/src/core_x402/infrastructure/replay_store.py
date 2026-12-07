@@ -221,7 +221,7 @@ class PostgresX402ReplayStore:
         )
         self._owns_pool = conn is None and pool is None
         with self._borrow_conn() as active:
-            apply_postgres_migrations(active, _X402_POSTGRES_MIGRATIONS)
+            apply_postgres_migrations(active, _X402_POSTGRES_MIGRATIONS, scope="core_x402")
 
     @contextmanager
     def _borrow_conn(self) -> Iterator[Any]:

@@ -56,6 +56,7 @@ class SQLiteLedger:
             apply_sqlite_migrations(
                 self._conn,
                 (Migration(version=1, name="initial_ledger_schema", statements=(SCHEMA_SQL,)),),
+                scope="core_ledger",
             )
 
     def _begin_immediate(self) -> None:

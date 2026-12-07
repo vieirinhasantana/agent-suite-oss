@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import ast
+import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
-from core_a2a import A2AServer, TaskEnvelope, TaskRecord, TaskState
+from core_a2a import (
+    A2AServer,
+    AsyncPostgresTaskStore,
+    PostgresTaskStore,
+    TaskEnvelope,
+    TaskRecord,
+    TaskState,
+    uuid7,
+)
 from core_ap2 import AP2MandatePayload, MandateType, sign_mandate, verify_mandate
 from core_auth import (
     MLDSAKeyPair,
@@ -17,13 +27,20 @@ from core_auth import (
     sign_attestation,
     verify_attestation,
 )
-from core_ledger import SQLiteLedger, to_micros
+from core_ledger import (
+    AsyncPostgresLedger,
+    PostgresLedger,
+    SQLiteLedger,
+    to_micros,
+)
+from core_ledger.infrastructure.migrations import Migration, apply_sqlite_migrations
 from core_mcp import DualTransportMCPServer, create_dual_protocol_app, get_current_auth
 from core_x402 import (
     HEADER_PAYMENT_RESPONSE,
     InMemoryFacilitator,
     MaxAmountPolicyHook,
     PaymentSettlementResult,
+    PostgresX402ReplayStore,
     X402Client,
     X402Middleware,
     X402RoutePrice,
@@ -251,7 +268,7 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_x402,
     )
 
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.3.1"
     assert hasattr(core_auth, "MLDSAKeyPair")
     assert hasattr(core_auth, "KeyRing")
     assert not hasattr(core_auth, "Ed25519KeyPair")
@@ -261,3 +278,188 @@ def test_unified_agent_suite_oss_exports() -> None:
     assert hasattr(core_mcp, "DualTransportMCPServer")
     assert hasattr(core_observability, "ObservabilityMiddleware")
     assert hasattr(core_x402, "HTTPFacilitatorClient")
+
+
+def _exec_pg_on_sqlite(
+    conn: sqlite3.Connection, sql: str, params: tuple[Any, ...]
+) -> sqlite3.Cursor | None:
+    if " ".join(sql.split()).startswith("SELECT pg_advisory_xact_lock"):
+        return None
+    translated = re.sub(r"\s+FOR UPDATE\b", "", sql).replace("%s", "?")
+    return conn.execute(translated, params)
+
+
+class _SharedPgCursor:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._cur: sqlite3.Cursor | None = None
+        self.rowcount = 0
+
+    def __enter__(self) -> _SharedPgCursor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self._cur is not None:
+            self._cur.close()
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        self._cur = _exec_pg_on_sqlite(self._conn, sql, params)
+        self.rowcount = self._cur.rowcount if self._cur is not None else 0
+
+    def fetchone(self) -> dict[str, Any] | None:
+        if self._cur is None:
+            return None
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        if self._cur is None:
+            return []
+        return [dict(r) for r in self._cur.fetchall()]
+
+
+class _SharedPgConn:
+    def __init__(self) -> None:
+        self._sqlite = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        self._sqlite.row_factory = sqlite3.Row
+
+    def cursor(self) -> _SharedPgCursor:
+        return _SharedPgCursor(self._sqlite)
+
+    def close(self) -> None:
+        self._sqlite.close()
+
+
+class _SharedAsyncPgCursor:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._cur: sqlite3.Cursor | None = None
+        self.rowcount = 0
+
+    async def __aenter__(self) -> _SharedAsyncPgCursor:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        if self._cur is not None:
+            self._cur.close()
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        self._cur = _exec_pg_on_sqlite(self._conn, sql, params)
+        self.rowcount = self._cur.rowcount if self._cur is not None else 0
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        if self._cur is None:
+            return None
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        if self._cur is None:
+            return []
+        return [dict(r) for r in self._cur.fetchall()]
+
+
+class _SharedAsyncPgConn:
+    def __init__(self) -> None:
+        self._sqlite = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        self._sqlite.row_factory = sqlite3.Row
+
+    def cursor(self) -> _SharedAsyncPgCursor:
+        return _SharedAsyncPgCursor(self._sqlite)
+
+    async def close(self) -> None:
+        self._sqlite.close()
+
+
+def test_shared_postgres_database_scoped_migrations_do_not_collide() -> None:
+    now = datetime.now(UTC)
+    shared = _SharedPgConn()
+
+    ledger = PostgresLedger(conn=shared)
+    task_store = PostgresTaskStore(conn=shared)
+    x402_store = PostgresX402ReplayStore(conn=shared)
+
+    res = ledger.reserve(
+        agent_id="shared-pg-agent",
+        amount_micros=to_micros("1.00"),
+        currency="USD",
+        idempotency_key="shared-pg-1",
+        daily_hard_cap_micros=to_micros("5.00"),
+        now=now,
+    )
+    assert res.amount_micros == to_micros("1.00")
+
+    tid = uuid7()
+    task_store.create(
+        TaskRecord(
+            task_id=tid,
+            context_id=uuid7(),
+            caller_agent_id="shared-pg-agent",
+            skill_id="demo",
+            state=TaskState.SUBMITTED,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert task_store.get(tid).task_id == tid
+
+    nonce = f"nonce-{uuid7()}"
+    x402_store.issue_challenge(
+        nonce,
+        resource="/a2a/tasks",
+        amount_micros=1000,
+        expires_at=now + timedelta(minutes=5),
+    )
+    assert x402_store.consume_payment(
+        tx_hash=f"0x{uuid7()}", nonce=nonce, require_issued_nonce=True
+    )
+    shared.close()
+
+    sqlite_conn = sqlite3.connect(":memory:")
+    applied_a = apply_sqlite_migrations(
+        sqlite_conn,
+        (Migration(version=1, name="a", statements=("CREATE TABLE t_a (id TEXT PRIMARY KEY);",)),),
+        scope="scope_a",
+    )
+    applied_b = apply_sqlite_migrations(
+        sqlite_conn,
+        (Migration(version=1, name="b", statements=("CREATE TABLE t_b (id TEXT PRIMARY KEY);",)),),
+        scope="scope_b",
+    )
+    assert applied_a == [1]
+    assert applied_b == [1]
+    sqlite_conn.close()
+
+
+async def test_shared_async_postgres_database_scoped_migrations_do_not_collide() -> None:
+    now = datetime.now(UTC)
+    shared = _SharedAsyncPgConn()
+
+    ledger = AsyncPostgresLedger(conn=shared)
+    task_store = AsyncPostgresTaskStore(conn=shared)
+
+    res = await ledger.reserve(
+        agent_id="shared-apg-agent",
+        amount_micros=to_micros("2.50"),
+        currency="USD",
+        idempotency_key="shared-apg-1",
+        daily_hard_cap_micros=to_micros("5.00"),
+        now=now,
+    )
+    _, tx, _ = await ledger.settle(res.id, protocol="x402", now=now)
+    assert tx.amount_micros == to_micros("2.50")
+
+    tid = uuid7()
+    await task_store.create(
+        TaskRecord(
+            task_id=tid,
+            context_id=uuid7(),
+            caller_agent_id="shared-apg-agent",
+            skill_id="demo",
+            state=TaskState.SUBMITTED,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert (await task_store.get(tid)).task_id == tid
+    await shared.close()

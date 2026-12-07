@@ -7,7 +7,7 @@ import contextlib
 import importlib
 import json
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import TracebackType
@@ -180,19 +180,30 @@ async def _apg_all(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[An
         return list(await cur.fetchall())
 
 
-async def apply_async_postgres_migrations(conn: Any, migrations: tuple[Any, ...]) -> list[int]:
+async def apply_async_postgres_migrations(
+    conn: Any,
+    migrations: Sequence[Any],
+    *,
+    scope: str = "default",
+) -> list[int]:
     """Apply pending SQL migrations idempotently over an async PostgreSQL connection."""
     await _apg_exec(
         conn,
         """
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS agent_suite_schema_migrations (
+            scope TEXT NOT NULL,
+            version INTEGER NOT NULL,
             name TEXT NOT NULL,
-            applied_at TEXT NOT NULL
+            applied_at TEXT NOT NULL,
+            PRIMARY KEY (scope, version)
         )
         """,
     )
-    rows = await _apg_all(conn, "SELECT version FROM schema_migrations")
+    rows = await _apg_all(
+        conn,
+        "SELECT version FROM agent_suite_schema_migrations WHERE scope = %s",
+        (scope,),
+    )
     existing = {int(r["version"] if isinstance(r, dict) else r[0]) for r in rows}
     applied: list[int] = []
     for mig in sorted(migrations, key=lambda m: m.version):
@@ -202,8 +213,9 @@ async def apply_async_postgres_migrations(conn: Any, migrations: tuple[Any, ...]
             await _apg_exec(conn, stmt)
         await _apg_exec(
             conn,
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (%s, %s, %s)",
-            (mig.version, mig.name, to_iso(utc_now())),
+            "INSERT INTO agent_suite_schema_migrations (scope, version, name, applied_at) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (scope, version) DO NOTHING",
+            (scope, mig.version, mig.name, to_iso(utc_now())),
         )
         applied.append(mig.version)
     return applied
@@ -243,7 +255,9 @@ class AsyncPostgresLedger:
             if self._owns_pool and self._pool is not None:
                 await self._pool.open()
             async with self._borrow_conn() as conn:
-                await apply_async_postgres_migrations(conn, POSTGRES_LEDGER_MIGRATIONS)
+                await apply_async_postgres_migrations(
+                    conn, POSTGRES_LEDGER_MIGRATIONS, scope="core_ledger"
+                )
             self._initialized = True
 
     async def __aenter__(self) -> AsyncPostgresLedger:

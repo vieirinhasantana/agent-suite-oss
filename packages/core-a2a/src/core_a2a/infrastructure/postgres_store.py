@@ -63,7 +63,7 @@ class PostgresTaskStore:
             self._owns_pool = pool is None
 
         with self._borrow_conn() as active:
-            apply_postgres_migrations(active, _A2A_POSTGRES_MIGRATIONS)
+            apply_postgres_migrations(active, _A2A_POSTGRES_MIGRATIONS, scope="core_a2a")
 
     @contextmanager
     def _borrow_conn(self) -> Iterator[Any]:
