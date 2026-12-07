@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/vieirinhasantana/agent-suite-oss/main/assets/logo.jpg" alt="agent-suite-oss logo" width="240" />
+</p>
+
 # agent-suite-oss
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-111111.svg)](https://www.python.org/downloads/)
