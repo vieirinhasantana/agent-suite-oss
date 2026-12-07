@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import sqlite3
 import threading
@@ -153,6 +154,32 @@ class SQLiteRevocationStore:
             self._conn.close()
 
 
+def _supports_pg_advisory_lock(conn: Any) -> bool:
+    return type(conn).__module__.startswith(("psycopg", "pg8000")) or bool(
+        getattr(conn, "supports_advisory_lock", False)
+    )
+
+
+@contextmanager
+def _pg_ddl_lock(conn: Any, lock_key: str) -> Iterator[None]:
+    if not _supports_pg_advisory_lock(conn):
+        yield
+        return
+    autocommit = bool(getattr(conn, "autocommit", True))
+    if autocommit:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception), conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+        return
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+    yield
+
+
 class PostgresRevocationStore:
     """Thread-safe PostgreSQL store for revoked attestation or mandate identifiers."""
 
@@ -171,7 +198,11 @@ class PostgresRevocationStore:
         self._owns_pool = False
         if self._direct_conn is None and self._pool is None:
             self._direct_conn = _connect_postgres(dsn)
-        with self._borrow_conn() as active, active.cursor() as cur:
+        with (
+            self._borrow_conn() as active,
+            _pg_ddl_lock(active, "agent_suite:ddl:auth_revocations"),
+            active.cursor() as cur,
+        ):
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS auth_revocations (

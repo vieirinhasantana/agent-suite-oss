@@ -129,3 +129,20 @@ async def test_live_async_postgres_ledger_and_task_store() -> None:
         )
         await task_store.create(rec)
         assert (await task_store.get(tid)).task_id == tid
+
+
+def test_live_postgres_concurrent_multiworker_ddl_startup() -> None:
+    def boot_stores(_idx: int) -> bool:
+        rev = PostgresRevocationStore(PG_URL)
+        tasks = PostgresTaskStore(PG_URL)
+        ledger = PostgresLedger(PG_URL)
+        x402 = PostgresX402ReplayStore(PG_URL)
+        rev.close()
+        tasks.close()
+        ledger.close()
+        x402.close()
+        return True
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(boot_stores, range(6)))
+    assert results == [True] * 6

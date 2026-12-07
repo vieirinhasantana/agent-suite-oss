@@ -27,6 +27,7 @@ from core_ledger.domain.models import (
     Transaction,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
+from core_ledger.infrastructure.migrations import _supports_pg_advisory_lock
 from core_ledger.infrastructure.postgres_connection import normalize_postgres_dsn
 from core_ledger.infrastructure.postgres_schema import POSTGRES_LEDGER_MIGRATIONS
 from core_ledger.infrastructure.sqlite_schema import (
@@ -180,6 +181,23 @@ async def _apg_all(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[An
         return list(await cur.fetchall())
 
 
+@asynccontextmanager
+async def _async_pg_ddl_lock(conn: Any, lock_key: str) -> AsyncIterator[None]:
+    if not _supports_pg_advisory_lock(conn):
+        yield
+        return
+    if bool(getattr(conn, "autocommit", True)):
+        await _apg_exec(conn, "SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):
+                await _apg_exec(conn, "SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+        return
+    await _apg_exec(conn, "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+    yield
+
+
 async def apply_async_postgres_migrations(
     conn: Any,
     migrations: Sequence[Any],
@@ -187,38 +205,39 @@ async def apply_async_postgres_migrations(
     scope: str = "default",
 ) -> list[int]:
     """Apply pending SQL migrations idempotently over an async PostgreSQL connection."""
-    await _apg_exec(
-        conn,
-        """
-        CREATE TABLE IF NOT EXISTS agent_suite_schema_migrations (
-            scope TEXT NOT NULL,
-            version INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            applied_at TEXT NOT NULL,
-            PRIMARY KEY (scope, version)
-        )
-        """,
-    )
-    rows = await _apg_all(
-        conn,
-        "SELECT version FROM agent_suite_schema_migrations WHERE scope = %s",
-        (scope,),
-    )
-    existing = {int(r["version"] if isinstance(r, dict) else r[0]) for r in rows}
-    applied: list[int] = []
-    for mig in sorted(migrations, key=lambda m: m.version):
-        if mig.version in existing:
-            continue
-        for stmt in mig.statements:
-            await _apg_exec(conn, stmt)
+    async with _async_pg_ddl_lock(conn, "agent_suite:ddl:schema_migrations"):
         await _apg_exec(
             conn,
-            "INSERT INTO agent_suite_schema_migrations (scope, version, name, applied_at) "
-            "VALUES (%s, %s, %s, %s) ON CONFLICT (scope, version) DO NOTHING",
-            (scope, mig.version, mig.name, to_iso(utc_now())),
+            """
+            CREATE TABLE IF NOT EXISTS agent_suite_schema_migrations (
+                scope TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                PRIMARY KEY (scope, version)
+            )
+            """,
         )
-        applied.append(mig.version)
-    return applied
+        rows = await _apg_all(
+            conn,
+            "SELECT version FROM agent_suite_schema_migrations WHERE scope = %s",
+            (scope,),
+        )
+        existing = {int(r["version"] if isinstance(r, dict) else r[0]) for r in rows}
+        applied: list[int] = []
+        for mig in sorted(migrations, key=lambda m: m.version):
+            if mig.version in existing:
+                continue
+            for stmt in mig.statements:
+                await _apg_exec(conn, stmt)
+            await _apg_exec(
+                conn,
+                "INSERT INTO agent_suite_schema_migrations (scope, version, name, applied_at) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (scope, version) DO NOTHING",
+                (scope, mig.version, mig.name, to_iso(utc_now())),
+            )
+            applied.append(mig.version)
+        return applied
 
 
 class AsyncPostgresLedger:

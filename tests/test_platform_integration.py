@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from core_a2a import (
     A2AServer,
     AsyncPostgresTaskStore,
@@ -22,6 +23,7 @@ from core_a2a import (
 from core_ap2 import AP2MandatePayload, MandateType, sign_mandate, verify_mandate
 from core_auth import (
     MLDSAKeyPair,
+    PostgresRevocationStore,
     TrustAttestationPayload,
     canonical_sha256,
     sign_attestation,
@@ -33,7 +35,12 @@ from core_ledger import (
     SQLiteLedger,
     to_micros,
 )
-from core_ledger.infrastructure.migrations import Migration, apply_sqlite_migrations
+from core_ledger.infrastructure.async_postgres import apply_async_postgres_migrations
+from core_ledger.infrastructure.migrations import (
+    Migration,
+    apply_postgres_migrations,
+    apply_sqlite_migrations,
+)
 from core_mcp import DualTransportMCPServer, create_dual_protocol_app, get_current_auth
 from core_x402 import (
     HEADER_PAYMENT_RESPONSE,
@@ -268,7 +275,7 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_x402,
     )
 
-    assert __version__ == "0.3.1"
+    assert __version__ == "0.3.2"
     assert hasattr(core_auth, "MLDSAKeyPair")
     assert hasattr(core_auth, "KeyRing")
     assert not hasattr(core_auth, "Ed25519KeyPair")
@@ -281,17 +288,26 @@ def test_unified_agent_suite_oss_exports() -> None:
 
 
 def _exec_pg_on_sqlite(
-    conn: sqlite3.Connection, sql: str, params: tuple[Any, ...]
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple[Any, ...],
+    log: list[str] | None = None,
 ) -> sqlite3.Cursor | None:
-    if " ".join(sql.split()).startswith("SELECT pg_advisory_xact_lock"):
+    normalized = " ".join(sql.split())
+    if log is not None:
+        log.append(normalized)
+    if normalized.startswith(
+        ("SELECT pg_advisory_xact_lock", "SELECT pg_advisory_lock", "SELECT pg_advisory_unlock")
+    ):
         return None
     translated = re.sub(r"\s+FOR UPDATE\b", "", sql).replace("%s", "?")
     return conn.execute(translated, params)
 
 
 class _SharedPgCursor:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, log: list[str] | None = None) -> None:
         self._conn = conn
+        self._log = log
         self._cur: sqlite3.Cursor | None = None
         self.rowcount = 0
 
@@ -303,7 +319,7 @@ class _SharedPgCursor:
             self._cur.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
-        self._cur = _exec_pg_on_sqlite(self._conn, sql, params)
+        self._cur = _exec_pg_on_sqlite(self._conn, sql, params, self._log)
         self.rowcount = self._cur.rowcount if self._cur is not None else 0
 
     def fetchone(self) -> dict[str, Any] | None:
@@ -319,20 +335,24 @@ class _SharedPgCursor:
 
 
 class _SharedPgConn:
-    def __init__(self) -> None:
+    def __init__(self, *, supports_advisory_lock: bool = False) -> None:
         self._sqlite = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self._sqlite.row_factory = sqlite3.Row
+        self.supports_advisory_lock = supports_advisory_lock
+        self.autocommit = True
+        self.executed_sql: list[str] = []
 
     def cursor(self) -> _SharedPgCursor:
-        return _SharedPgCursor(self._sqlite)
+        return _SharedPgCursor(self._sqlite, self.executed_sql)
 
     def close(self) -> None:
         self._sqlite.close()
 
 
 class _SharedAsyncPgCursor:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, log: list[str] | None = None) -> None:
         self._conn = conn
+        self._log = log
         self._cur: sqlite3.Cursor | None = None
         self.rowcount = 0
 
@@ -344,7 +364,7 @@ class _SharedAsyncPgCursor:
             self._cur.close()
 
     async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
-        self._cur = _exec_pg_on_sqlite(self._conn, sql, params)
+        self._cur = _exec_pg_on_sqlite(self._conn, sql, params, self._log)
         self.rowcount = self._cur.rowcount if self._cur is not None else 0
 
     async def fetchone(self) -> dict[str, Any] | None:
@@ -360,12 +380,15 @@ class _SharedAsyncPgCursor:
 
 
 class _SharedAsyncPgConn:
-    def __init__(self) -> None:
+    def __init__(self, *, supports_advisory_lock: bool = False) -> None:
         self._sqlite = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self._sqlite.row_factory = sqlite3.Row
+        self.supports_advisory_lock = supports_advisory_lock
+        self.autocommit = True
+        self.executed_sql: list[str] = []
 
     def cursor(self) -> _SharedAsyncPgCursor:
-        return _SharedAsyncPgCursor(self._sqlite)
+        return _SharedAsyncPgCursor(self._sqlite, self.executed_sql)
 
     async def close(self) -> None:
         self._sqlite.close()
@@ -463,3 +486,40 @@ async def test_shared_async_postgres_database_scoped_migrations_do_not_collide()
     )
     assert (await task_store.get(tid)).task_id == tid
     await shared.close()
+
+
+async def test_postgres_ddl_uses_advisory_locks_on_supported_connections() -> None:
+    rev_conn = _SharedPgConn(supports_advisory_lock=True)
+    PostgresRevocationStore(conn=rev_conn)
+    assert rev_conn.executed_sql[0].startswith("SELECT pg_advisory_lock")
+    assert any("CREATE TABLE IF NOT EXISTS auth_revocations" in s for s in rev_conn.executed_sql)
+    assert rev_conn.executed_sql[-1].startswith("SELECT pg_advisory_unlock")
+    rev_conn.close()
+
+    mig_conn = _SharedPgConn(supports_advisory_lock=True)
+    apply_postgres_migrations(
+        mig_conn,
+        (Migration(version=1, name="ok", statements=("CREATE TABLE ok_t (id TEXT PRIMARY KEY)",)),),
+        scope="ddl_test",
+    )
+    assert mig_conn.executed_sql[0].startswith("SELECT pg_advisory_lock")
+    assert mig_conn.executed_sql[-1].startswith("SELECT pg_advisory_unlock")
+
+    with pytest.raises(sqlite3.OperationalError):
+        apply_postgres_migrations(
+            mig_conn,
+            (Migration(version=2, name="bad", statements=("NOT VALID SQL",)),),
+            scope="ddl_test",
+        )
+    assert mig_conn.executed_sql[-1].startswith("SELECT pg_advisory_unlock")
+    mig_conn.close()
+
+    async_conn = _SharedAsyncPgConn(supports_advisory_lock=True)
+    await apply_async_postgres_migrations(
+        async_conn,
+        (Migration(version=1, name="ok", statements=("CREATE TABLE async_t (id TEXT)",)),),
+        scope="ddl_async_test",
+    )
+    assert async_conn.executed_sql[0].startswith("SELECT pg_advisory_lock")
+    assert async_conn.executed_sql[-1].startswith("SELECT pg_advisory_unlock")
+    await async_conn.close()
