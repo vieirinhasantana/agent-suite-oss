@@ -6,6 +6,7 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-111111.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-111111.svg)](LICENSE)
+[![Website](https://img.shields.io/badge/website-agent--suite.dev-111111.svg)](https://agent-suite.dev)
 [![CI](https://github.com/vieirinhasantana/agent-suite-oss/actions/workflows/ci.yml/badge.svg)](https://github.com/vieirinhasantana/agent-suite-oss/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/agent-suite-oss?label=PyPI&cacheSeconds=300)](https://pypi.org/project/agent-suite-oss/)
 [![PyPI - Python](https://img.shields.io/pypi/pyversions/agent-suite-oss?cacheSeconds=300)](https://pypi.org/project/agent-suite-oss/)
@@ -13,7 +14,7 @@
 
 Open-core Python 3.12+ foundation for building **dual-protocol AI agent services** with **MCP** (`stdio` + Streamable HTTP), **A2A** (`Agent Card` + task lifecycle), **AP2 mandates**, **post-quantum ML-DSA-65 (FIPS 204) cryptography**, a **decimal-safe SQLite & PostgreSQL sub-ledger**, and **HTTP 402 (`x402`) payments**.
 
-Repository: https://github.com/vieirinhasantana/agent-suite-oss
+Website: https://agent-suite.dev · Repository: https://github.com/vieirinhasantana/agent-suite-oss
 
 ---
 

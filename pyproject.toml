@@ -42,7 +42,8 @@ async-postgres = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/vieirinhasantana/agent-suite-oss"
+Homepage = "https://agent-suite.dev"
+Documentation = "https://agent-suite.dev"
 Repository = "https://github.com/vieirinhasantana/agent-suite-oss"
 Issues = "https://github.com/vieirinhasantana/agent-suite-oss/issues"
 
