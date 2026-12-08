@@ -12,7 +12,7 @@ This file tells LLMs and engineers **what lives where**, **what dependencies are
 | `core_ledger` | `packages/core-ledger/src/core_ledger/` | Decimal-safe `1e-6` micro-unit math, atomic SQLite, pooled sync & native async (`AsyncPostgresLedger`) PostgreSQL ledgers, schema migrations, `create_ledger()`, CSV export |
 | `core_a2a` | `packages/core-a2a/src/core_a2a/` | UUID v7, A2A task state machine + async SSE streaming, `A2AClient`, memory/SQLite/PostgreSQL & `AsyncPostgresTaskStore`, signed anti-DNS-rebinding webhooks, Bearer auth |
 | `core_mcp` | `packages/core-mcp/src/core_mcp/` | OAuth 2.1 RFC 9728 metadata, `TokenVerifier` (`MLDSAJWTVerifier`, `StaticAPIKeyVerifier`, `OAuth2IntrospectionVerifier`), scoped tools, stdio + Streamable HTTP server wrapper |
-| `core_x402` | `packages/core-x402/src/core_x402/` | HTTP 402 wire codecs, pattern routes, policy hook, `HTTPFacilitatorClient`, persistent `X402ReplayStore`, `httpx` client, ASGI middleware |
+| `core_x402` | `packages/core-x402/src/core_x402/` | HTTP 402 wire codecs, pattern routes, policy hook, `HTTPFacilitatorClient`, `EvmX402Settler` + EIP-3009/ERC-20 helpers (`[crypto]`), persistent `X402ReplayStore`, `httpx` client, ASGI middleware |
 | `core_observability` | `packages/core-observability/src/core_observability/` | W3C `traceparent` + `x-correlation-id` ASGI middleware, structured JSON logging, optional OpenTelemetry span bridge |
 
 Facade package: `src/agent_suite_oss/__init__.py` re-exports all seven `core_*` namespaces.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-suite-oss"
-version = "0.3.2"
+version = "0.3.3"
 description = "Open-core shared platform libraries for AI agents (MCP + A2A + AP2 + Post-Quantum ML-DSA-65 + Ledger + x402 + Observability)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -40,6 +40,9 @@ async-postgres = [
   "psycopg>=3.2",
   "psycopg-pool>=3.2",
 ]
+crypto = [
+  "eth-account>=0.13",
+]
 
 [project.urls]
 Homepage = "https://agent-suite.dev"
@@ -49,6 +52,7 @@ Issues = "https://github.com/vieirinhasantana/agent-suite-oss/issues"
 
 [dependency-groups]
 dev = [
+  "eth-account>=0.13",
   "mypy>=1.11",
   "pytest>=8.0",
   "pytest-asyncio>=0.24",
@@ -125,5 +129,5 @@ mypy_path = [
 ]
 
 [[tool.mypy.overrides]]
-module = ["psycopg.*", "psycopg2.*", "psycopg_pool.*"]
+module = ["eth_account.*", "psycopg.*", "psycopg2.*", "psycopg_pool.*"]
 ignore_missing_imports = true

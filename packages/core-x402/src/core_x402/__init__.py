@@ -23,6 +23,18 @@ from core_x402.domain.ports import (
     X402ReplayStore,
 )
 from core_x402.infrastructure.client import X402Client, X402Response
+from core_x402.infrastructure.evm_settler import (
+    EVM_NETWORKS,
+    EvmErc20Sender,
+    EvmErc20TransferResult,
+    EvmNetworkConfig,
+    EvmX402Settler,
+    encode_erc20_transfer_data,
+    is_valid_evm_address,
+    micros_to_token_base_units,
+    resolve_evm_network_config,
+    sign_eip3009_authorization,
+)
 from core_x402.infrastructure.facilitator import (
     HTTPFacilitatorClient,
     InMemoryFacilitator,
@@ -36,6 +48,11 @@ from core_x402.infrastructure.replay_store import (
 from core_x402.interfaces.middleware import X402Middleware, X402RoutePrice
 
 __all__ = [
+    "EVM_NETWORKS",
+    "EvmErc20Sender",
+    "EvmErc20TransferResult",
+    "EvmNetworkConfig",
+    "EvmX402Settler",
     "HEADER_PAYMENT",
     "HEADER_PAYMENT_REQUIRED",
     "HEADER_PAYMENT_RESPONSE",
@@ -61,5 +78,10 @@ __all__ = [
     "X402RoutePrice",
     "create_x402_replay_store",
     "decode_header_payload",
+    "encode_erc20_transfer_data",
     "encode_header_payload",
+    "is_valid_evm_address",
+    "micros_to_token_base_units",
+    "resolve_evm_network_config",
+    "sign_eip3009_authorization",
 ]

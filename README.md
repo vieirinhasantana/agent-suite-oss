@@ -33,6 +33,8 @@ Website: https://agent-suite.dev · Repository: https://github.com/vieirinhasant
 
 ```bash
 pip install agent-suite-oss
+# With optional EVM / EIP-3009 x402 settlement support:
+pip install 'agent-suite-oss[crypto]'
 ```
 
 Or with [`uv`](https://docs.astral.sh/uv/):
@@ -52,7 +54,7 @@ uv add agent-suite-oss
 | `core_auth` | `MLDSAKeyPair`, `KeyRing` / `/.well-known/jwks.json`, `sign_jwt` / `verify_jwt` (`ML-DSA-65`, `aud`/`jti`), persistent `RevocationStore`, `TrustAttestationPayload` |
 | `core_ap2` | `AP2MandatePayload`, `sign_mandate` / `verify_mandate` (key rotation + revocation), `create_intent_mandate` -> `create_cart_mandate` -> `create_payment_mandate` |
 | `core_ledger` | `SQLiteLedger`, `PostgresLedger` + `PostgresConnectionPool` & native async `AsyncPostgresLedger` (`[async-postgres]`), schema migrations, `to_micros` / `from_micros`, atomic `reserve` / `settle` / `release` / `expire_stale_reservations`, CSV export |
-| `core_x402` | `X402Middleware` (path templates & strict nonce), `X402Client`, `HTTPFacilitatorClient`, persistent `X402ReplayStore`, `MaxAmountPolicyHook`, `InMemoryFacilitator` |
+| `core_x402` | `X402Middleware` (path templates & strict nonce), `X402Client`, `HTTPFacilitatorClient`, `EvmX402Settler` (`sign_eip3009_authorization` & EVM helpers via `[crypto]`), persistent `X402ReplayStore`, `MaxAmountPolicyHook`, `InMemoryFacilitator` |
 | `core_observability` | `ObservabilityMiddleware`, W3C `traceparent` + `x-correlation-id` propagation, `JsonLogFormatter`, zero-hard-dep OpenTelemetry `start_span` |
 
 ---
@@ -195,7 +197,7 @@ app.add_middleware(
 )
 ```
 
-On the client side, `core_x402.X402Client` intercepts `402 Payment Required`, runs your `PaymentPolicyHook` (e.g., `MaxAmountPolicyHook`), settles via `PaymentSettler`, and retries once with `X-PAYMENT`.
+On the client side, `core_x402.X402Client` intercepts `402 Payment Required`, runs your `PaymentPolicyHook` (e.g., `MaxAmountPolicyHook`), settles via `PaymentSettler` (including `EvmX402Settler` with `agent-suite-oss[crypto]` for real EIP-3009 USDC authorizations or direct ERC-20 RPC), and retries once with `X-PAYMENT`.
 
 ---
 

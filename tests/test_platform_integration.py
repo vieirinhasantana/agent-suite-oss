@@ -69,6 +69,7 @@ def test_core_packages_have_no_product_coupling() -> None:
         "core_observability",
         "core_x402",
         "cryptography",
+        "eth_account",
         "pydantic",
         "fastapi",
         "starlette",
@@ -275,7 +276,7 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_x402,
     )
 
-    assert __version__ == "0.3.2"
+    assert __version__ == "0.3.3"
     assert hasattr(core_auth, "MLDSAKeyPair")
     assert hasattr(core_auth, "KeyRing")
     assert not hasattr(core_auth, "Ed25519KeyPair")
@@ -285,6 +286,8 @@ def test_unified_agent_suite_oss_exports() -> None:
     assert hasattr(core_mcp, "DualTransportMCPServer")
     assert hasattr(core_observability, "ObservabilityMiddleware")
     assert hasattr(core_x402, "HTTPFacilitatorClient")
+    assert hasattr(core_x402, "EvmX402Settler")
+    assert hasattr(core_x402, "sign_eip3009_authorization")
 
 
 def _exec_pg_on_sqlite(
