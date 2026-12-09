@@ -55,8 +55,8 @@
 - `interfaces/`: `middleware.py` (`MCPAuthMiddleware`), `server.py` (`DualTransportMCPServer`), `dual.py` (`create_dual_protocol_app`)
 
 ### `core_x402`
-- `domain/`: `exceptions.py`, `models.py` (`PaymentRequirement`, `PaymentProof`, header codecs), `ports.py` (`PaymentVerifier`, `PaymentSettler`, `PaymentPolicyHook`, `X402ReplayStore`), `policies.py` (`MaxAmountPolicyHook`)
-- `infrastructure/`: `replay_store.py` (`InMemoryX402ReplayStore`, `SQLiteX402ReplayStore`, `PostgresX402ReplayStore`, `create_x402_replay_store`), `facilitator.py` (`InMemoryFacilitator`, `HTTPFacilitatorClient`), `client.py` (`X402Client`, `X402Response`)
+- `domain/`: `exceptions.py`, `models.py` (`PaymentRequirement`, `PaymentProof`, `PaymentSettlementResult`, header codecs), `ports.py` (`PaymentVerifier`, `PaymentSettler`, `PaymentPolicyHook`, `X402ReplayStore`), `policies.py` (`MaxAmountPolicyHook`)
+- `infrastructure/`: `replay_store.py` (`InMemoryX402ReplayStore`, `SQLiteX402ReplayStore`, `PostgresX402ReplayStore`, `create_x402_replay_store`), `facilitator.py` (`InMemoryFacilitator`, `HTTPFacilitatorClient`), `evm_settler.py` (`EvmX402Settler`, `sign_eip3009_authorization`, `EVM_NETWORKS`, `EvmNetworkConfig`, `EvmErc20Sender`, `EvmErc20TransferResult`, `encode_erc20_transfer_data`, `is_valid_evm_address`, `micros_to_token_base_units`, `resolve_evm_network_config` via optional `[crypto]` extra), `client.py` (`X402Client`, `X402Response`)
 - `interfaces/`: `middleware.py` (`X402Middleware`, `X402RoutePrice`)
 
 ### `core_observability`
