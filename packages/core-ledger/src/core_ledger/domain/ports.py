@@ -25,6 +25,8 @@ class LedgerRepository(Protocol):
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reservation",
+        payload_hash: str | None = None,
     ) -> Reservation: ...
 
     def settle(
@@ -39,6 +41,8 @@ class LedgerRepository(Protocol):
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]: ...
 
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation: ...
@@ -61,6 +65,7 @@ class LedgerRepository(Protocol):
         receipt_url: str | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Transaction, Receipt]: ...
 
     def get_daily_spend(
@@ -98,6 +103,8 @@ class AsyncLedgerRepository(Protocol):
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reservation",
+        payload_hash: str | None = None,
     ) -> Reservation: ...
 
     async def settle(
@@ -112,6 +119,8 @@ class AsyncLedgerRepository(Protocol):
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]: ...
 
     async def release(
@@ -136,6 +145,7 @@ class AsyncLedgerRepository(Protocol):
         receipt_url: str | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Transaction, Receipt]: ...
 
     async def get_daily_spend(

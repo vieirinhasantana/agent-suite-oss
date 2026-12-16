@@ -66,6 +66,92 @@ def test_idempotency_replay_and_conflict() -> None:
             )
 
 
+def test_payload_hash_and_agent_scoped_idempotency() -> None:
+    with SQLiteLedger(":memory:") as ledger:
+        r1 = ledger.reserve(
+            agent_id="agent-a",
+            amount_micros=to_micros("10.00"),
+            currency="USD",
+            idempotency_key="shared-key",
+            merchant="payee-a",
+        )
+        r2 = ledger.reserve(
+            agent_id="agent-b",
+            amount_micros=to_micros("20.00"),
+            currency="USD",
+            idempotency_key="shared-key",
+            merchant="payee-b",
+        )
+        assert r1.id != r2.id
+        assert r1.payload_hash
+        assert r2.payload_hash
+        assert r1.payload_hash != r2.payload_hash
+
+        with pytest.raises(IdempotencyConflictError):
+            ledger.reserve(
+                agent_id="agent-a",
+                amount_micros=to_micros("11.00"),
+                currency="USD",
+                idempotency_key="shared-key",
+                merchant="payee-a",
+            )
+
+        _, tx1, _ = ledger.settle(
+            r1.id, protocol="x402", actual_amount_micros=r1.amount_micros
+        )
+        assert tx1.payload_hash
+        assert tx1.payload_hash != r1.payload_hash
+
+        tx2, _ = ledger.record_transaction(
+            agent_id="agent-c",
+            protocol="acp",
+            merchant="payee-c",
+            amount_micros=to_micros("5.00"),
+            currency="USD",
+            idempotency_key="shared-key",
+        )
+        assert tx2.payload_hash
+
+
+def test_ten_parallel_same_key_replay_and_changed_payload_conflict(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "idempotent.sqlite"
+    with SQLiteLedger(db_file) as ledger:
+        def reserve_same(_: int) -> str:
+            return ledger.reserve(
+                agent_id="idem-agent",
+                amount_micros=to_micros("10.00"),
+                currency="USD",
+                idempotency_key="same-key",
+                merchant="payee-a",
+            ).id
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            ids = list(pool.map(reserve_same, range(10)))
+
+        assert len(set(ids)) == 1
+        summary = ledger.get_daily_spend("idem-agent", "USD")
+        assert summary.pending_micros == to_micros("10.00")
+
+        with pytest.raises(IdempotencyConflictError):
+            ledger.reserve(
+                agent_id="idem-agent",
+                amount_micros=to_micros("11.00"),
+                currency="USD",
+                idempotency_key="same-key",
+                merchant="payee-a",
+            )
+        with pytest.raises(IdempotencyConflictError):
+            ledger.reserve(
+                agent_id="idem-agent",
+                amount_micros=to_micros("10.00"),
+                currency="USD",
+                idempotency_key="same-key",
+                merchant="payee-b",
+            )
+
+
 def test_concurrent_reservations_respect_daily_hard_cap(tmp_path: Path) -> None:
     db_file = tmp_path / "ledger.sqlite"
     with SQLiteLedger(db_file) as ledger:
@@ -157,3 +243,72 @@ def test_settle_release_expiry_and_csv_export() -> None:
         csv_out = ledger.export_transactions_csv("agent-1")
         assert tx.id in csv_out
         assert "api.vendor.example" in csv_out
+
+
+async def test_keyed_locks_and_custom_settle_payload_hash() -> None:
+    import asyncio
+
+    from core_ledger import (
+        KeyedAsyncLock,
+        KeyedThreadLock,
+        compute_ledger_payload_hash,
+    )
+
+    h1 = compute_ledger_payload_hash(
+        agent_id="agent-1",
+        amount_micros=500_000,
+        currency="usdc",
+        payee="0xabc",
+        protocol="x402",
+    )
+    h2 = compute_ledger_payload_hash(
+        agent_id="agent-1",
+        amount_micros=500_000,
+        currency="USDC",
+        payee="0xabc",
+        protocol="X402",
+    )
+    assert h1 == h2
+
+    async_lock = KeyedAsyncLock()
+    thread_lock = KeyedThreadLock()
+    trace: list[str] = []
+
+    async def worker(tag: str) -> None:
+        async with async_lock.hold("agent-1:idem-1"):
+            trace.append(f"start-{tag}")
+            await asyncio.sleep(0.01)
+            trace.append(f"end-{tag}")
+
+    await asyncio.gather(worker("a"), worker("b"))
+    assert trace in (
+        ["start-a", "end-a", "start-b", "end-b"],
+        ["start-b", "end-b", "start-a", "end-a"],
+    )
+
+    with thread_lock.hold("agent-1:idem-1"), SQLiteLedger(":memory:") as ledger:
+        res = ledger.reserve(
+            agent_id="agent-1",
+            amount_micros=500_000,
+            currency="USDC",
+            idempotency_key="res-k1",
+            merchant="0xabc",
+            protocol="x402",
+            payload_hash=h1,
+        )
+        assert res.payload_hash == h1
+        _, tx, _ = ledger.settle(
+            res.id,
+            protocol="x402",
+            merchant="0xabc",
+            idempotency_key="tx-k1",
+            payload_hash=h1,
+        )
+        assert tx.payload_hash == h1
+        with pytest.raises(IdempotencyConflictError):
+            ledger.settle(
+                res.id,
+                protocol="x402",
+                merchant="0xdifferent",
+                idempotency_key="tx-k1",
+            )

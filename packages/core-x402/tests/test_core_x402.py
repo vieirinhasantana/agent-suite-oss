@@ -256,3 +256,132 @@ async def test_http_facilitator_strict_nonce_sqlite_replay_and_path_templates(tm
         )
         assert rej.status_code == 402
     replay_store.close()
+
+
+async def test_x402_v1_json_and_v2_header_presigning_price_and_domain_validation() -> None:
+    import base64
+    import json
+
+    from core_x402 import (
+        HEADER_PAYMENT_REQUIRED_V2,
+        AllowedDomainsPolicyHook,
+        CompositePolicyHook,
+        MaxAmountPolicyHook,
+        PaymentProof,
+        parse_x402_payment_requirement,
+    )
+
+    payee_ok = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    usdc_sepolia = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+
+    class _SpySettler(InMemoryFacilitator):
+        def __init__(self) -> None:
+            super().__init__(payer_address="buyer-wallet")
+            self.calls: list[PaymentRequirement] = []
+
+        async def settle(self, requirement: PaymentRequirement) -> PaymentProof:
+            self.calls.append(requirement)
+            return await super().settle(requirement)
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://verified.vendor.example/v1/expensive-v1":
+            return httpx.Response(
+                402,
+                json={
+                    "x402Version": 1,
+                    "accepts": [
+                        {
+                            "scheme": "exact",
+                            "network": "base-sepolia",
+                            "maxAmountRequired": "50000000",
+                            "resource": url,
+                            "payTo": payee_ok,
+                            "asset": usdc_sepolia,
+                        }
+                    ],
+                },
+            )
+        if url == "https://verified.vendor.example/v1/expensive-v2":
+            v2_raw = json.dumps(
+                {
+                    "x402Version": 2,
+                    "accepts": [
+                        {
+                            "scheme": "exact",
+                            "network": "eip155:84532",
+                            "amount": "30000000",
+                            "payTo": payee_ok,
+                            "asset": usdc_sepolia,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            hdr = base64.b64encode(v2_raw).decode("ascii")
+            return httpx.Response(402, headers={HEADER_PAYMENT_REQUIRED_V2: hdr})
+        if url == "https://untrusted.vendor.example/v1/cheap":
+            return httpx.Response(
+                402,
+                json={
+                    "x402Version": 1,
+                    "accepts": [
+                        {
+                            "scheme": "exact",
+                            "network": "base-sepolia",
+                            "maxAmountRequired": "10000",
+                            "payTo": payee_ok,
+                            "asset": usdc_sepolia,
+                        }
+                    ],
+                },
+            )
+        if url == "https://verified.vendor.example/v1/cheap":
+            if request.headers.get(HEADER_PAYMENT):
+                return httpx.Response(200, json={"data": "ok"})
+            return httpx.Response(
+                402,
+                json={
+                    "x402Version": 1,
+                    "accepts": [
+                        {
+                            "scheme": "exact",
+                            "network": "base-sepolia",
+                            "maxAmountRequired": "250000",
+                            "payTo": payee_ok,
+                            "asset": usdc_sepolia,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_handler)
+    async with httpx.AsyncClient(transport=transport) as raw:
+        probe = await raw.get("https://verified.vendor.example/v1/expensive-v2")
+        parsed = parse_x402_payment_requirement(probe)
+        assert parsed.amount_micros == 30_000_000
+        assert parsed.asset == "USDC"
+        assert parsed.network == "base-sepolia"
+        assert parsed.pay_to == payee_ok
+
+    spy = _SpySettler()
+    policy = CompositePolicyHook(
+        [
+            AllowedDomainsPolicyHook(["verified.vendor.example"]),
+            MaxAmountPolicyHook(max_amount_micros=1_000_000, allowed_assets={"USDC"}),
+        ]
+    )
+    async with X402Client(settler=spy, policy_hook=policy, transport=transport) as client:
+        with pytest.raises(X402PolicyDeniedError, match="amount_micros=50000000"):
+            await client.get("https://verified.vendor.example/v1/expensive-v1")
+        with pytest.raises(X402PolicyDeniedError, match="amount_micros=30000000"):
+            await client.get("https://verified.vendor.example/v1/expensive-v2")
+        with pytest.raises(X402PolicyDeniedError, match="allowed_domains"):
+            await client.get("https://untrusted.vendor.example/v1/cheap")
+        assert len(spy.calls) == 0
+
+        ok = await client.get("https://verified.vendor.example/v1/cheap")
+        assert ok.paid is True
+        assert ok.response.status_code == 200
+        assert len(spy.calls) == 1
+        assert spy.calls[0].amount_micros == 250_000

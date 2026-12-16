@@ -9,13 +9,11 @@ from typing import Any
 import httpx
 from core_observability import trace_headers
 
-from core_x402.domain.exceptions import X402PaymentFailedError
+from core_x402.domain.challenge_parser import parse_x402_challenge
 from core_x402.domain.models import (
     HEADER_PAYMENT,
-    HEADER_PAYMENT_REQUIRED,
     PaymentProof,
     PaymentRequirement,
-    decode_header_payload,
     encode_header_payload,
 )
 from core_x402.domain.ports import PaymentPolicyHook, PaymentSettler
@@ -26,6 +24,22 @@ def _with_trace_headers(headers: dict[str, Any] | None) -> dict[str, str]:
     if headers:
         merged.update({str(k): str(v) for k, v in headers.items()})
     return merged
+
+
+def parse_x402_payment_requirement(
+    response: httpx.Response,
+    *,
+    default_network: str = "base-sepolia",
+    default_asset: str = "USDC",
+) -> PaymentRequirement:
+    """Parse x402 price and payee from an httpx 402 Payment Required response."""
+    return parse_x402_challenge(
+        headers=response.headers,
+        body_text=response.text,
+        url=str(response.url),
+        default_network=default_network,
+        default_asset=default_asset,
+    )
 
 
 @dataclass(slots=True)
@@ -50,9 +64,13 @@ class X402Client:
         transport: httpx.AsyncBaseTransport | None = None,
         base_url: str = "",
         timeout: float = 10.0,
+        default_network: str = "base-sepolia",
+        default_asset: str = "USDC",
     ) -> None:
         self._settler = settler
         self._policy_hook = policy_hook
+        self._default_network = default_network
+        self._default_asset = default_asset
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             transport=transport,
@@ -81,13 +99,11 @@ class X402Client:
         if initial.status_code != 402:
             return X402Response(response=initial, paid=False)
 
-        raw_req = initial.headers.get(HEADER_PAYMENT_REQUIRED)
-        if not raw_req:
-            raise X402PaymentFailedError(
-                f"HTTP 402 from {initial.url} did not include {HEADER_PAYMENT_REQUIRED} header"
-            )
-
-        requirement = decode_header_payload(raw_req, PaymentRequirement)
+        requirement = parse_x402_payment_requirement(
+            initial,
+            default_network=self._default_network,
+            default_asset=self._default_asset,
+        )
         if self._policy_hook is not None:
             await self._policy_hook.authorize(requirement, str(initial.url))
 

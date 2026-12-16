@@ -22,11 +22,13 @@ from core_ledger.domain.models import (
     Reservation,
     ReservationStatus,
     Transaction,
+    compute_ledger_payload_hash,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
 from core_ledger.infrastructure.migrations import Migration, apply_sqlite_migrations
 from core_ledger.infrastructure.sqlite_schema import (
     SCHEMA_SQL,
+    SCHEMA_V2_STATEMENTS,
     canonical_hash,
     receipt_from_tx,
     row_to_reservation,
@@ -55,7 +57,18 @@ class SQLiteLedger:
             self._conn.execute("PRAGMA busy_timeout=5000")
             apply_sqlite_migrations(
                 self._conn,
-                (Migration(version=1, name="initial_ledger_schema", statements=(SCHEMA_SQL,)),),
+                (
+                    Migration(
+                        version=1,
+                        name="initial_ledger_schema",
+                        statements=(SCHEMA_SQL,),
+                    ),
+                    Migration(
+                        version=2,
+                        name="payload_hash_and_scoped_idempotency",
+                        statements=SCHEMA_V2_STATEMENTS,
+                    ),
+                ),
                 scope="core_ledger",
             )
 
@@ -115,9 +128,16 @@ class SQLiteLedger:
             """
             SELECT COALESCE(SUM(amount_micros), 0) AS total
             FROM reservations
-            WHERE agent_id = ? AND currency = ? AND created_day_utc = ? AND status = ?
+            WHERE agent_id = ? AND currency = ? AND created_day_utc = ?
+              AND status IN (?, ?)
             """,
-            (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
+            (
+                agent_id,
+                currency,
+                day_utc,
+                ReservationStatus.PENDING.value,
+                ReservationStatus.APPROVED.value,
+            ),
         ).fetchone()
         return int(settled_row["total"]), int(pending_row["total"])
 
@@ -141,15 +161,18 @@ class SQLiteLedger:
             )
 
     def _find_idempotent_reservation(
-        self, idempotency_key: str, fingerprint: str
+        self, agent_id: str, idempotency_key: str, fingerprint: str, payload_hash: str
     ) -> Reservation | None:
         existing = self._conn.execute(
-            "SELECT * FROM reservations WHERE idempotency_key = ?",
-            (idempotency_key,),
+            "SELECT * FROM reservations WHERE agent_id = ? AND idempotency_key = ?",
+            (agent_id, idempotency_key),
         ).fetchone()
         if existing is None:
             return None
-        if existing["request_fingerprint"] != fingerprint:
+        stored_hash = existing["payload_hash"]
+        if (stored_hash and stored_hash != payload_hash) or (
+            existing["request_fingerprint"] != fingerprint
+        ):
             raise IdempotencyConflictError(
                 f"Idempotency key {idempotency_key!r} reused with different payload"
             )
@@ -168,13 +191,23 @@ class SQLiteLedger:
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reservation",
+        payload_hash: str | None = None,
     ) -> Reservation:
         """Atomically reserve funds against an agent's daily cap."""
         if amount_micros < 0:
             raise ValueError("amount_micros must be non-negative")
         norm_currency = currency.upper()
+        norm_protocol = protocol.strip().lower() or "reservation"
         now_dt = utc_now(now)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=norm_protocol,
+        )
         fingerprint = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -183,13 +216,16 @@ class SQLiteLedger:
                 "task_id": task_id,
                 "merchant": merchant,
                 "mandate_hash": mandate_hash,
+                "payload_hash": resolved_hash,
             }
         )
 
         with self._lock:
             self._begin_immediate()
             try:
-                existing = self._find_idempotent_reservation(idempotency_key, fingerprint)
+                existing = self._find_idempotent_reservation(
+                    agent_id, idempotency_key, fingerprint, resolved_hash
+                )
                 if existing is not None:
                     self._commit()
                     return existing
@@ -203,6 +239,7 @@ class SQLiteLedger:
                     amount_micros=amount_micros,
                     currency=norm_currency,
                     idempotency_key=idempotency_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     task_id=task_id,
                     merchant=merchant,
@@ -224,6 +261,7 @@ class SQLiteLedger:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         fingerprint: str,
         task_id: str | None,
         merchant: str | None,
@@ -240,9 +278,9 @@ class SQLiteLedger:
             """
             INSERT INTO reservations (
                 id, agent_id, amount_micros, currency, status, idempotency_key,
-                request_fingerprint, task_id, merchant, mandate_hash,
+                payload_hash, request_fingerprint, task_id, merchant, mandate_hash,
                 expires_at, expires_at_epoch_us, created_day_utc, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 res_id,
@@ -251,6 +289,7 @@ class SQLiteLedger:
                 currency,
                 ReservationStatus.PENDING.value,
                 idempotency_key,
+                payload_hash,
                 fingerprint,
                 task_id,
                 merchant,
@@ -269,7 +308,13 @@ class SQLiteLedger:
         return cast(sqlite3.Row, row)
 
     def _handle_settled_reservation(
-        self, row: sqlite3.Row, actual_amount_micros: int | None
+        self,
+        row: sqlite3.Row,
+        *,
+        protocol: str,
+        merchant: str | None,
+        actual_amount_micros: int | None,
+        payload_hash: str | None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         tx_row = self._conn.execute(
             "SELECT * FROM transactions WHERE reservation_id = ?",
@@ -277,9 +322,26 @@ class SQLiteLedger:
         ).fetchone()
         if tx_row is None:
             raise InvalidReservationStateError("Settled reservation missing transaction")
-        if actual_amount_micros is not None and actual_amount_micros != tx_row["amount_micros"]:
+        expected_amount = (
+            actual_amount_micros
+            if actual_amount_micros is not None
+            else int(tx_row["amount_micros"])
+        )
+        expected_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=row["agent_id"],
+            amount_micros=expected_amount,
+            currency=row["currency"],
+            payee=merchant or tx_row["merchant"],
+            protocol=protocol,
+        )
+        stored_hash = tx_row["payload_hash"]
+        amount_mismatch = (
+            actual_amount_micros is not None
+            and actual_amount_micros != int(tx_row["amount_micros"])
+        )
+        if amount_mismatch or (stored_hash and stored_hash != expected_hash):
             raise IdempotencyConflictError(
-                "Reservation already settled with a different amount"
+                "Reservation already settled with a different payload"
             )
         self._commit()
         tx = row_to_transaction(tx_row)
@@ -313,6 +375,7 @@ class SQLiteLedger:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         fingerprint: str,
         receipt_url: str | None,
         receipt_hash: str,
@@ -325,9 +388,9 @@ class SQLiteLedger:
             INSERT INTO transactions (
                 id, agent_id, reservation_id, mandate_id, mandate_hash, task_id,
                 protocol, merchant, amount_micros, currency, idempotency_key,
-                request_fingerprint, receipt_url, receipt_hash, metadata_json,
-                created_day_utc, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                payload_hash, request_fingerprint, receipt_url, receipt_hash,
+                metadata_json, created_day_utc, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tx_id,
@@ -341,6 +404,7 @@ class SQLiteLedger:
                 amount_micros,
                 currency,
                 idempotency_key,
+                payload_hash,
                 fingerprint,
                 receipt_url,
                 receipt_hash,
@@ -367,6 +431,8 @@ class SQLiteLedger:
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         """Settle a pending reservation into an immutable transaction and receipt."""
         now_dt = utc_now(now)
@@ -382,9 +448,49 @@ class SQLiteLedger:
                 if row is None:
                     raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
 
+                final_merchant = merchant or row["merchant"] or "unknown"
+                tx_idem_key = idempotency_key or f"settle:{reservation_id}"
+                check_amount = (
+                    actual_amount_micros
+                    if actual_amount_micros is not None
+                    else int(row["amount_micros"])
+                )
+                resolved_hash = payload_hash or compute_ledger_payload_hash(
+                    agent_id=row["agent_id"],
+                    amount_micros=check_amount,
+                    currency=row["currency"],
+                    payee=final_merchant,
+                    protocol=protocol,
+                )
+                fingerprint = canonical_hash(
+                    {
+                        "reservation_id": reservation_id,
+                        "amount_micros": check_amount,
+                        "protocol": protocol,
+                        "merchant": final_merchant,
+                        "payload_hash": resolved_hash,
+                    }
+                )
+                existing_tx = (
+                    self._find_idempotent_transaction(
+                        row["agent_id"], tx_idem_key, fingerprint, resolved_hash
+                    )
+                    if idempotency_key is not None
+                    else None
+                )
+                if existing_tx is not None:
+                    self._commit()
+                    return row_to_reservation(row), existing_tx[0], existing_tx[1]
+
                 status = ReservationStatus(row["status"])
                 if status == ReservationStatus.SETTLED:
-                    return self._handle_settled_reservation(row, actual_amount_micros)
+                    return self._handle_settled_reservation(
+                        row,
+                        protocol=protocol,
+                        merchant=merchant,
+                        actual_amount_micros=actual_amount_micros,
+                        payload_hash=payload_hash,
+                    )
                 if status in (ReservationStatus.RELEASED, ReservationStatus.EXPIRED):
                     raise InvalidReservationStateError(
                         f"Cannot settle reservation in status {status.value!r}"
@@ -399,7 +505,6 @@ class SQLiteLedger:
 
                 settle_amount = self._validate_settle_amount(row, actual_amount_micros)
                 tx_id = f"tx_{uuid.uuid4().hex}"
-                final_merchant = merchant or row["merchant"] or "unknown"
                 final_mandate_hash = mandate_hash or row["mandate_hash"]
                 receipt_hash = canonical_hash(
                     {
@@ -413,14 +518,6 @@ class SQLiteLedger:
                         "mandate_id": mandate_id,
                         "mandate_hash": final_mandate_hash,
                         "issued_at": now_iso,
-                    }
-                )
-                fingerprint = canonical_hash(
-                    {
-                        "reservation_id": reservation_id,
-                        "amount_micros": settle_amount,
-                        "protocol": protocol,
-                        "merchant": final_merchant,
                     }
                 )
 
@@ -439,7 +536,8 @@ class SQLiteLedger:
                     merchant=final_merchant,
                     amount_micros=settle_amount,
                     currency=row["currency"],
-                    idempotency_key=f"settle:{reservation_id}",
+                    idempotency_key=tx_idem_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     receipt_url=receipt_url,
                     receipt_hash=receipt_hash,
@@ -494,15 +592,18 @@ class SQLiteLedger:
                 raise
 
     def _find_idempotent_transaction(
-        self, idempotency_key: str, fingerprint: str
+        self, agent_id: str, idempotency_key: str, fingerprint: str, payload_hash: str
     ) -> tuple[Transaction, Receipt] | None:
         existing = self._conn.execute(
-            "SELECT * FROM transactions WHERE idempotency_key = ?",
-            (idempotency_key,),
+            "SELECT * FROM transactions WHERE agent_id = ? AND idempotency_key = ?",
+            (agent_id, idempotency_key),
         ).fetchone()
         if existing is None:
             return None
-        if existing["request_fingerprint"] != fingerprint:
+        stored_hash = existing["payload_hash"]
+        if (stored_hash and stored_hash != payload_hash) or (
+            existing["request_fingerprint"] != fingerprint
+        ):
             raise IdempotencyConflictError(
                 f"Idempotency key {idempotency_key!r} reused with different payload"
             )
@@ -525,6 +626,7 @@ class SQLiteLedger:
         receipt_url: str | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Transaction, Receipt]:
         """Directly record an idempotent append-only transaction without prior reservation."""
         if amount_micros < 0:
@@ -533,6 +635,13 @@ class SQLiteLedger:
         now_dt = utc_now(now)
         now_iso = to_iso(now_dt)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=protocol,
+        )
         fingerprint = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -543,13 +652,16 @@ class SQLiteLedger:
                 "mandate_id": mandate_id,
                 "mandate_hash": mandate_hash,
                 "task_id": task_id,
+                "payload_hash": resolved_hash,
             }
         )
 
         with self._lock:
             self._begin_immediate()
             try:
-                existing = self._find_idempotent_transaction(idempotency_key, fingerprint)
+                existing = self._find_idempotent_transaction(
+                    agent_id, idempotency_key, fingerprint, resolved_hash
+                )
                 if existing is not None:
                     self._commit()
                     return existing
@@ -584,6 +696,7 @@ class SQLiteLedger:
                     amount_micros=amount_micros,
                     currency=norm_currency,
                     idempotency_key=idempotency_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     receipt_url=receipt_url,
                     receipt_hash=receipt_hash,

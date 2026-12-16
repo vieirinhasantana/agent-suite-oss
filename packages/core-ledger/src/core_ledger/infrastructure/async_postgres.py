@@ -25,6 +25,7 @@ from core_ledger.domain.models import (
     Reservation,
     ReservationStatus,
     Transaction,
+    compute_ledger_payload_hash,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
 from core_ledger.infrastructure.migrations import _supports_pg_advisory_lock
@@ -354,8 +355,15 @@ class AsyncPostgresLedger:
         pending_row = await _apg_one(
             conn,
             "SELECT COALESCE(SUM(amount_micros), 0) AS total FROM reservations "
-            "WHERE agent_id = %s AND currency = %s AND created_day_utc = %s AND status = %s",
-            (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
+            "WHERE agent_id = %s AND currency = %s AND created_day_utc = %s "
+            "AND status IN (%s, %s)",
+            (
+                agent_id,
+                currency,
+                day_utc,
+                ReservationStatus.PENDING.value,
+                ReservationStatus.APPROVED.value,
+            ),
         )
         assert settled_row is not None and pending_row is not None
         return int(settled_row["total"]), int(pending_row["total"])
@@ -397,13 +405,23 @@ class AsyncPostgresLedger:
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reservation",
+        payload_hash: str | None = None,
     ) -> Reservation:
         """Atomically reserve funds against an agent's daily cap using async Postgres."""
         if amount_micros < 0:
             raise ValueError("amount_micros must be non-negative")
         norm_currency = currency.upper()
+        norm_protocol = protocol.strip().lower() or "reservation"
         now_dt = utc_now(now)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=norm_protocol,
+        )
         fp = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -412,17 +430,21 @@ class AsyncPostgresLedger:
                 "task_id": task_id,
                 "merchant": merchant,
                 "mandate_hash": mandate_hash,
+                "payload_hash": resolved_hash,
             }
         )
         async with self._tx() as conn:
             await self._advisory_lock(conn, agent_id, norm_currency, day_utc)
             existing = await _apg_one(
                 conn,
-                "SELECT * FROM reservations WHERE idempotency_key = %s",
-                (idempotency_key,),
+                "SELECT * FROM reservations WHERE agent_id = %s AND idempotency_key = %s",
+                (agent_id, idempotency_key),
             )
             if existing is not None:
-                if existing["request_fingerprint"] != fp:
+                stored_hash = existing["payload_hash"]
+                if (stored_hash and stored_hash != resolved_hash) or (
+                    existing["request_fingerprint"] != fp
+                ):
                     raise IdempotencyConflictError(
                         f"Idempotency key {idempotency_key!r} reused with different payload"
                     )
@@ -439,9 +461,9 @@ class AsyncPostgresLedger:
                 """
                 INSERT INTO reservations (
                     id, agent_id, amount_micros, currency, status, idempotency_key,
-                    request_fingerprint, task_id, merchant, mandate_hash,
+                    payload_hash, request_fingerprint, task_id, merchant, mandate_hash,
                     expires_at, expires_at_epoch_us, created_day_utc, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     res_id,
@@ -450,6 +472,7 @@ class AsyncPostgresLedger:
                     norm_currency,
                     ReservationStatus.PENDING.value,
                     idempotency_key,
+                    resolved_hash,
                     fp,
                     task_id,
                     merchant,
@@ -465,6 +488,24 @@ class AsyncPostgresLedger:
             assert row is not None
             return row_to_reservation(row)
 
+    async def _find_async_tx(
+        self, conn: Any, agent_id: str, idempotency_key: str, fp: str, payload_hash: str
+    ) -> tuple[Transaction, Receipt] | None:
+        existing = await _apg_one(
+            conn,
+            "SELECT * FROM transactions WHERE agent_id = %s AND idempotency_key = %s",
+            (agent_id, idempotency_key),
+        )
+        if existing is None:
+            return None
+        stored_hash = existing["payload_hash"]
+        if (stored_hash and stored_hash != payload_hash) or (existing["request_fingerprint"] != fp):
+            raise IdempotencyConflictError(
+                f"Idempotency key {idempotency_key!r} reused with different payload"
+            )
+        tx = row_to_transaction(existing)
+        return tx, receipt_from_tx(tx)
+
     async def settle(
         self,
         reservation_id: str,
@@ -477,6 +518,8 @@ class AsyncPostgresLedger:
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         """Settle a pending reservation into an immutable transaction and receipt."""
         now_dt = utc_now(now)
@@ -491,9 +534,49 @@ class AsyncPostgresLedger:
             )
             if row is None:
                 raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
+            final_merchant = merchant or row["merchant"] or "unknown"
+            tx_idem_key = idempotency_key or f"settle:{reservation_id}"
+            check_amount = (
+                actual_amount_micros
+                if actual_amount_micros is not None
+                else int(row["amount_micros"])
+            )
+            resolved_hash = payload_hash or compute_ledger_payload_hash(
+                agent_id=row["agent_id"],
+                amount_micros=check_amount,
+                currency=row["currency"],
+                payee=final_merchant,
+                protocol=protocol,
+            )
+            fp = canonical_hash(
+                {
+                    "reservation_id": reservation_id,
+                    "amount_micros": check_amount,
+                    "protocol": protocol,
+                    "merchant": final_merchant,
+                    "payload_hash": resolved_hash,
+                }
+            )
+            existing_tx = (
+                await self._find_async_tx(
+                    conn, row["agent_id"], tx_idem_key, fp, resolved_hash
+                )
+                if idempotency_key is not None
+                else None
+            )
+            if existing_tx is not None:
+                return row_to_reservation(row), existing_tx[0], existing_tx[1]
+
             status = ReservationStatus(row["status"])
             if status == ReservationStatus.SETTLED:
-                return await self._handle_settled(conn, row, actual_amount_micros)
+                return await self._handle_settled(
+                    conn,
+                    row,
+                    protocol=protocol,
+                    merchant=merchant,
+                    actual_amount_micros=actual_amount_micros,
+                    payload_hash=payload_hash,
+                )
             if status in (ReservationStatus.RELEASED, ReservationStatus.EXPIRED):
                 raise InvalidReservationStateError(
                     f"Cannot settle reservation in status {status.value!r}"
@@ -519,7 +602,6 @@ class AsyncPostgresLedger:
                 )
 
             tx_id = f"tx_{uuid.uuid4().hex}"
-            final_merchant = merchant or row["merchant"] or "unknown"
             final_mandate_hash = mandate_hash or row["mandate_hash"]
             r_hash = canonical_hash(
                 {
@@ -551,10 +633,9 @@ class AsyncPostgresLedger:
                 merchant=final_merchant,
                 amount_micros=settle_amount,
                 currency=row["currency"],
-                idempotency_key=f"settle:{reservation_id}",
-                fingerprint=canonical_hash(
-                    {"reservation_id": reservation_id, "amount_micros": settle_amount}
-                ),
+                idempotency_key=tx_idem_key,
+                payload_hash=resolved_hash,
+                fingerprint=fp,
                 receipt_url=receipt_url,
                 receipt_hash=r_hash,
                 metadata=dict(metadata or {}),
@@ -569,15 +650,39 @@ class AsyncPostgresLedger:
             return row_to_reservation(updated_res), tx, receipt_from_tx(tx)
 
     async def _handle_settled(
-        self, conn: Any, row: Any, actual_amount_micros: int | None
+        self,
+        conn: Any,
+        row: Any,
+        *,
+        protocol: str,
+        merchant: str | None,
+        actual_amount_micros: int | None,
+        payload_hash: str | None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         tx_row = await _apg_one(
             conn, "SELECT * FROM transactions WHERE reservation_id = %s", (row["id"],)
         )
         if tx_row is None:
             raise InvalidReservationStateError("Settled reservation missing transaction")
-        if actual_amount_micros is not None and actual_amount_micros != tx_row["amount_micros"]:
-            raise IdempotencyConflictError("Reservation already settled with a different amount")
+        expected_amount = (
+            actual_amount_micros
+            if actual_amount_micros is not None
+            else int(tx_row["amount_micros"])
+        )
+        expected_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=row["agent_id"],
+            amount_micros=expected_amount,
+            currency=row["currency"],
+            payee=merchant or tx_row["merchant"],
+            protocol=protocol,
+        )
+        stored_hash = tx_row["payload_hash"]
+        amount_mismatch = (
+            actual_amount_micros is not None
+            and actual_amount_micros != int(tx_row["amount_micros"])
+        )
+        if amount_mismatch or (stored_hash and stored_hash != expected_hash):
+            raise IdempotencyConflictError("Reservation already settled with a different payload")
         tx = row_to_transaction(tx_row)
         return row_to_reservation(row), tx, receipt_from_tx(tx)
 
@@ -596,6 +701,7 @@ class AsyncPostgresLedger:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         fingerprint: str,
         receipt_url: str | None,
         receipt_hash: str,
@@ -609,9 +715,9 @@ class AsyncPostgresLedger:
             INSERT INTO transactions (
                 id, agent_id, reservation_id, mandate_id, mandate_hash, task_id,
                 protocol, merchant, amount_micros, currency, idempotency_key,
-                request_fingerprint, receipt_url, receipt_hash, metadata_json,
-                created_day_utc, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                payload_hash, request_fingerprint, receipt_url, receipt_hash,
+                metadata_json, created_day_utc, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 tx_id,
@@ -625,6 +731,7 @@ class AsyncPostgresLedger:
                 amount_micros,
                 currency,
                 idempotency_key,
+                payload_hash,
                 fingerprint,
                 receipt_url,
                 receipt_hash,
@@ -680,6 +787,7 @@ class AsyncPostgresLedger:
         receipt_url: str | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Transaction, Receipt]:
         """Record an idempotent append-only transaction asynchronously."""
         if amount_micros < 0:
@@ -688,6 +796,13 @@ class AsyncPostgresLedger:
         now_dt = utc_now(now)
         now_iso = to_iso(now_dt)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=protocol,
+        )
         fp = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -698,20 +813,14 @@ class AsyncPostgresLedger:
                 "mandate_id": mandate_id,
                 "mandate_hash": mandate_hash,
                 "task_id": task_id,
+                "payload_hash": resolved_hash,
             }
         )
         async with self._tx() as conn:
             await self._advisory_lock(conn, agent_id, norm_currency, day_utc)
-            existing = await _apg_one(
-                conn, "SELECT * FROM transactions WHERE idempotency_key = %s", (idempotency_key,)
-            )
+            existing = await self._find_async_tx(conn, agent_id, idempotency_key, fp, resolved_hash)
             if existing is not None:
-                if existing["request_fingerprint"] != fp:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key {idempotency_key!r} reused with different payload"
-                    )
-                tx = row_to_transaction(existing)
-                return tx, receipt_from_tx(tx)
+                return existing
 
             await self._expire_stale(conn, now_dt)
             await self._assert_daily_cap(
@@ -744,11 +853,12 @@ class AsyncPostgresLedger:
                 amount_micros=amount_micros,
                 currency=norm_currency,
                 idempotency_key=idempotency_key,
+                payload_hash=resolved_hash,
                 fingerprint=fp,
                 receipt_url=receipt_url,
                 receipt_hash=r_hash,
                 metadata=dict(metadata or {}),
-                day_utc=day_utc,
+                day_utc=now_dt.strftime("%Y-%m-%d"),
                 now_iso=now_iso,
             )
             tx = row_to_transaction(row)

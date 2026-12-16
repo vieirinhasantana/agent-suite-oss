@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from core_mcp.domain.auth import OAuthProtectedResourceMetadata
 from core_mcp.interfaces.hardening import (
+    AdminSecretMiddleware,
     MaxBodySizeMiddleware,
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
@@ -132,6 +133,10 @@ def _attach_hardening_middlewares(
     rate_limit_burst: int | None,
     max_request_body_bytes: int | None,
     cors_allow_origins: Sequence[str],
+    admin_secret: str | None = None,
+    admin_path_prefixes: Sequence[str] = ("/admin",),
+    admin_path_predicate: Callable[[str], bool] | None = None,
+    enforce_admin_routes: bool = False,
 ) -> None:
     if max_request_body_bytes is not None:
         app.add_middleware(MaxBodySizeMiddleware, max_body_bytes=max_request_body_bytes)
@@ -145,6 +150,14 @@ def _attach_hardening_middlewares(
         app.add_middleware(SecurityHeadersMiddleware)
     if enable_observability:
         app.add_middleware(ObservabilityMiddleware, metrics=metrics_registry)
+    if admin_secret is not None or enforce_admin_routes:
+        app.add_middleware(
+            AdminSecretMiddleware,
+            admin_secret=admin_secret,
+            admin_path_prefixes=admin_path_prefixes,
+            admin_path_predicate=admin_path_predicate,
+            enforce=enforce_admin_routes,
+        )
     if cors_allow_origins:
         origins = list(cors_allow_origins)
         app.add_middleware(
@@ -175,6 +188,10 @@ def create_dual_protocol_app(
     rate_limit_burst: int | None = None,
     max_request_body_bytes: int | None = None,
     enable_security_headers: bool = True,
+    admin_secret: str | None = None,
+    admin_path_prefixes: Sequence[str] = ("/admin",),
+    admin_path_predicate: Callable[[str], bool] | None = None,
+    enforce_admin_routes: bool = False,
 ) -> FastAPI:
     """Create a FastAPI app exposing /health, /ready, /metrics, /mcp, A2A, JWKS, and hardening."""
     shutdown_hooks = tuple(on_shutdown)
@@ -219,6 +236,10 @@ def create_dual_protocol_app(
         rate_limit_burst=rate_limit_burst,
         max_request_body_bytes=max_request_body_bytes,
         cors_allow_origins=cors_allow_origins,
+        admin_secret=admin_secret,
+        admin_path_prefixes=admin_path_prefixes,
+        admin_path_predicate=admin_path_predicate,
+        enforce_admin_routes=enforce_admin_routes,
     )
     app.state.metrics = resolved_metrics
     return app

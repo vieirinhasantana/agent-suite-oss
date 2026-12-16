@@ -429,3 +429,79 @@ async def test_mcp_hardening_ready_metrics_cors_ratelimit_bodysize_and_composite
         assert r_metrics.status_code == 200
         assert "agent_suite_http_requests_total" in r_metrics.text
         assert "/oss/echo" in r_metrics.text
+
+
+async def test_control_plane_admin_secret_isolation_and_agent_env_guard() -> None:
+    from core_mcp import (
+        DualTransportMCPServer,
+        build_mcp_token_verifier,
+        create_dual_protocol_app,
+        is_admin_authenticated,
+        validate_admin_secret,
+        validate_agent_runtime_env,
+    )
+    from fastapi import APIRouter, Request
+
+    with pytest.raises(ValueError, match="required"):
+        validate_admin_secret("")
+    with pytest.raises(ValueError, match="must not match"):
+        validate_admin_secret("sk-agent-1", agent_credentials=["sk-agent-1"])
+    assert validate_admin_secret("adm-secret-1", agent_credentials=["sk-agent-1"]) == "adm-secret-1"
+
+    validate_agent_runtime_env({"AGENT_SUITE_API_KEY": "sk-agent-1", "MCP_URL": "http://localhost"})
+    with pytest.raises(ValueError, match="EVM_PRIVATE_KEY"):
+        validate_agent_runtime_env({"EVM_PRIVATE_KEY": "0x1234"})
+    with pytest.raises(ValueError, match="APP_ADMIN_SECRET"):
+        validate_agent_runtime_env({"APP_ADMIN_SECRET": "top-secret"})
+
+    verifier = build_mcp_token_verifier(
+        api_keys=["sk-agent-1"],
+        default_agent_id="worker-01",
+    )
+    mcp = DualTransportMCPServer(
+        "isolated-control-plane",
+        token_verifier=verifier,
+        require_auth=True,
+        protected_paths=("/mcp",),
+    )
+
+    @mcp.tool()
+    def status_tool() -> str:
+        return "ok"
+
+    admin = APIRouter(prefix="/admin")
+
+    @admin.post("/kill-switch")
+    async def kill_switch(request: Request) -> dict[str, bool]:
+        return {"admin": is_admin_authenticated(request)}
+
+    app = create_dual_protocol_app(
+        title="IsolatedControlPlane",
+        mcp_server=mcp,
+        extra_routers=[admin],
+        admin_secret="adm-secret-1",
+        admin_path_prefixes=("/admin",),
+        enforce_admin_routes=True,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        r_no_auth = await client.post("/admin/kill-switch")
+        assert r_no_auth.status_code == 401
+
+        r_agent_tok = await client.post(
+            "/admin/kill-switch",
+            headers={"Authorization": "Bearer sk-agent-1"},
+        )
+        assert r_agent_tok.status_code == 401
+
+        r_admin_ok = await client.post(
+            "/admin/kill-switch",
+            headers={"Authorization": "Bearer adm-secret-1"},
+        )
+        assert r_admin_ok.status_code == 200
+        assert r_admin_ok.json() == {"admin": True}

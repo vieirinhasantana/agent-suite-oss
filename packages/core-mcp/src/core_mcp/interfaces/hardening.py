@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from core_mcp.domain.auth import verify_admin_bearer_token
 
 
 def _extract_client_key(headers: dict[str, str], scope: Scope) -> str:
@@ -234,3 +237,93 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_security)
+
+
+def _matches_admin_path(
+    path: str,
+    prefixes: tuple[str, ...],
+    predicate: Callable[[str], bool] | None,
+) -> bool:
+    if any(path == p or path.startswith(f"{p}/") for p in prefixes):
+        return True
+    return bool(predicate is not None and predicate(path))
+
+
+def is_admin_authenticated(
+    request_or_scope: Any, *, state_key: str = "admin_authenticated"
+) -> bool:
+    """Return True if AdminSecretMiddleware authenticated the request as control-plane admin."""
+    scope: Mapping[str, Any] | None = None
+    if isinstance(request_or_scope, Mapping):
+        scope = request_or_scope
+    elif hasattr(request_or_scope, "scope") and isinstance(request_or_scope.scope, Mapping):
+        scope = request_or_scope.scope
+    if scope is not None:
+        state = scope.get("state")
+        if isinstance(state, Mapping):
+            return bool(state.get(state_key))
+    req_state = getattr(request_or_scope, "state", None)
+    return bool(getattr(req_state, state_key, False))
+
+
+class AdminSecretMiddleware:
+    """Isolates control-plane admin Bearer authentication from agent MCP token verifiers."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        admin_secret: str | None,
+        admin_path_prefixes: Sequence[str] = ("/admin",),
+        admin_path_predicate: Callable[[str], bool] | None = None,
+        enforce: bool = False,
+        state_key: str = "admin_authenticated",
+    ) -> None:
+        self.app = app
+        self._admin_secret = (admin_secret or "").strip() or None
+        self._prefixes = tuple(admin_path_prefixes)
+        self._predicate = admin_path_predicate
+        self._enforce = enforce
+        self._state_key = state_key
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if not _matches_admin_path(path, self._prefixes, self._predicate):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        if verify_admin_bearer_token(headers.get("authorization"), self._admin_secret):
+            updated_scope = dict(scope)
+            updated_scope["headers"] = [
+                (key, value)
+                for key, value in scope.get("headers", [])
+                if key.lower() not in (b"authorization", b"x-api-key")
+            ]
+            updated_scope["state"] = {
+                **scope.get("state", {}),
+                self._state_key: True,
+            }
+            await self.app(updated_scope, receive, send)
+            return
+
+        if self._enforce:
+            await _send_json_response(
+                send,
+                status=401,
+                payload={
+                    "error": "unauthorized",
+                    "detail": "Valid admin bearer secret required",
+                },
+                extra_headers=((b"www-authenticate", b'Bearer realm="admin"'),),
+            )
+            return
+
+        await self.app(scope, receive, send)

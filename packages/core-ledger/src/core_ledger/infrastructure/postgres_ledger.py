@@ -23,6 +23,7 @@ from core_ledger.domain.models import (
     Reservation,
     ReservationStatus,
     Transaction,
+    compute_ledger_payload_hash,
 )
 from core_ledger.infrastructure.csv_exporter import export_transactions_to_csv
 from core_ledger.infrastructure.postgres_connection import (
@@ -153,9 +154,16 @@ class PostgresLedger:
             """
             SELECT COALESCE(SUM(amount_micros), 0) AS total
             FROM reservations
-            WHERE agent_id = %s AND currency = %s AND created_day_utc = %s AND status = %s
+            WHERE agent_id = %s AND currency = %s AND created_day_utc = %s
+              AND status IN (%s, %s)
             """,
-            (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
+            (
+                agent_id,
+                currency,
+                day_utc,
+                ReservationStatus.PENDING.value,
+                ReservationStatus.APPROVED.value,
+            ),
         )
         assert settled_row is not None and pending_row is not None
         return int(settled_row["total"]), int(pending_row["total"])
@@ -180,16 +188,19 @@ class PostgresLedger:
             )
 
     def _find_idempotent_reservation(
-        self, idempotency_key: str, fingerprint: str
+        self, agent_id: str, idempotency_key: str, fingerprint: str, payload_hash: str
     ) -> Reservation | None:
         existing = pg_fetchone(
             self._conn,
-            "SELECT * FROM reservations WHERE idempotency_key = %s",
-            (idempotency_key,),
+            "SELECT * FROM reservations WHERE agent_id = %s AND idempotency_key = %s",
+            (agent_id, idempotency_key),
         )
         if existing is None:
             return None
-        if existing["request_fingerprint"] != fingerprint:
+        stored_hash = existing["payload_hash"]
+        if (stored_hash and stored_hash != payload_hash) or (
+            existing["request_fingerprint"] != fingerprint
+        ):
             raise IdempotencyConflictError(
                 f"Idempotency key {idempotency_key!r} reused with different payload"
             )
@@ -202,6 +213,7 @@ class PostgresLedger:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         fingerprint: str,
         task_id: str | None,
         merchant: str | None,
@@ -219,9 +231,9 @@ class PostgresLedger:
             """
             INSERT INTO reservations (
                 id, agent_id, amount_micros, currency, status, idempotency_key,
-                request_fingerprint, task_id, merchant, mandate_hash,
+                payload_hash, request_fingerprint, task_id, merchant, mandate_hash,
                 expires_at, expires_at_epoch_us, created_day_utc, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 res_id,
@@ -230,6 +242,7 @@ class PostgresLedger:
                 currency,
                 ReservationStatus.PENDING.value,
                 idempotency_key,
+                payload_hash,
                 fingerprint,
                 task_id,
                 merchant,
@@ -256,13 +269,23 @@ class PostgresLedger:
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reservation",
+        payload_hash: str | None = None,
     ) -> Reservation:
         """Atomically reserve funds against an agent's daily cap."""
         if amount_micros < 0:
             raise ValueError("amount_micros must be non-negative")
         norm_currency = currency.upper()
+        norm_protocol = protocol.strip().lower() or "reservation"
         now_dt = utc_now(now)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=norm_protocol,
+        )
         fingerprint = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -271,6 +294,7 @@ class PostgresLedger:
                 "task_id": task_id,
                 "merchant": merchant,
                 "mandate_hash": mandate_hash,
+                "payload_hash": resolved_hash,
             }
         )
 
@@ -278,7 +302,9 @@ class PostgresLedger:
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
-                existing = self._find_idempotent_reservation(idempotency_key, fingerprint)
+                existing = self._find_idempotent_reservation(
+                    agent_id, idempotency_key, fingerprint, resolved_hash
+                )
                 if existing is not None:
                     self._commit()
                     return existing
@@ -292,6 +318,7 @@ class PostgresLedger:
                     amount_micros=amount_micros,
                     currency=norm_currency,
                     idempotency_key=idempotency_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     task_id=task_id,
                     merchant=merchant,
@@ -307,7 +334,13 @@ class PostgresLedger:
                 raise
 
     def _handle_settled_reservation(
-        self, row: Any, actual_amount_micros: int | None
+        self,
+        row: Any,
+        *,
+        protocol: str,
+        merchant: str | None,
+        actual_amount_micros: int | None,
+        payload_hash: str | None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         tx_row = pg_fetchone(
             self._conn,
@@ -316,9 +349,26 @@ class PostgresLedger:
         )
         if tx_row is None:
             raise InvalidReservationStateError("Settled reservation missing transaction")
-        if actual_amount_micros is not None and actual_amount_micros != tx_row["amount_micros"]:
+        expected_amount = (
+            actual_amount_micros
+            if actual_amount_micros is not None
+            else int(tx_row["amount_micros"])
+        )
+        expected_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=row["agent_id"],
+            amount_micros=expected_amount,
+            currency=row["currency"],
+            payee=merchant or tx_row["merchant"],
+            protocol=protocol,
+        )
+        stored_hash = tx_row["payload_hash"]
+        amount_mismatch = (
+            actual_amount_micros is not None
+            and actual_amount_micros != int(tx_row["amount_micros"])
+        )
+        if amount_mismatch or (stored_hash and stored_hash != expected_hash):
             raise IdempotencyConflictError(
-                "Reservation already settled with a different amount"
+                "Reservation already settled with a different payload"
             )
         self._commit()
         tx = row_to_transaction(tx_row)
@@ -350,6 +400,7 @@ class PostgresLedger:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         fingerprint: str,
         receipt_url: str | None,
         receipt_hash: str,
@@ -363,9 +414,9 @@ class PostgresLedger:
             INSERT INTO transactions (
                 id, agent_id, reservation_id, mandate_id, mandate_hash, task_id,
                 protocol, merchant, amount_micros, currency, idempotency_key,
-                request_fingerprint, receipt_url, receipt_hash, metadata_json,
-                created_day_utc, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                payload_hash, request_fingerprint, receipt_url, receipt_hash,
+                metadata_json, created_day_utc, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 tx_id,
@@ -379,6 +430,7 @@ class PostgresLedger:
                 amount_micros,
                 currency,
                 idempotency_key,
+                payload_hash,
                 fingerprint,
                 receipt_url,
                 receipt_hash,
@@ -401,11 +453,14 @@ class PostgresLedger:
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         """Settle a pending reservation into an immutable transaction and receipt."""
         now_dt = utc_now(now)
         now_iso = to_iso(now_dt)
         now_us = to_epoch_us(now_dt)
+        committed = False
 
         with self._borrow_conn():
             self._begin()
@@ -418,9 +473,52 @@ class PostgresLedger:
                 if row is None:
                     raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
 
+                final_merchant = merchant or row["merchant"] or "unknown"
+                tx_idem_key = idempotency_key or f"settle:{reservation_id}"
+                check_amount = (
+                    actual_amount_micros
+                    if actual_amount_micros is not None
+                    else int(row["amount_micros"])
+                )
+                resolved_hash = payload_hash or compute_ledger_payload_hash(
+                    agent_id=row["agent_id"],
+                    amount_micros=check_amount,
+                    currency=row["currency"],
+                    payee=final_merchant,
+                    protocol=protocol,
+                )
+                fingerprint = canonical_hash(
+                    {
+                        "reservation_id": reservation_id,
+                        "amount_micros": check_amount,
+                        "protocol": protocol,
+                        "merchant": final_merchant,
+                        "payload_hash": resolved_hash,
+                    }
+                )
+                existing_tx = (
+                    self._find_idempotent_transaction(
+                        row["agent_id"], tx_idem_key, fingerprint, resolved_hash
+                    )
+                    if idempotency_key is not None
+                    else None
+                )
+                if existing_tx is not None:
+                    self._commit()
+                    committed = True
+                    return row_to_reservation(row), existing_tx[0], existing_tx[1]
+
                 status = ReservationStatus(row["status"])
                 if status == ReservationStatus.SETTLED:
-                    return self._handle_settled_reservation(row, actual_amount_micros)
+                    res = self._handle_settled_reservation(
+                        row,
+                        protocol=protocol,
+                        merchant=merchant,
+                        actual_amount_micros=actual_amount_micros,
+                        payload_hash=payload_hash,
+                    )
+                    committed = True
+                    return res
                 if status in (ReservationStatus.RELEASED, ReservationStatus.EXPIRED):
                     raise InvalidReservationStateError(
                         f"Cannot settle reservation in status {status.value!r}"
@@ -432,11 +530,11 @@ class PostgresLedger:
                         (ReservationStatus.EXPIRED.value, now_iso, reservation_id),
                     )
                     self._commit()
+                    committed = True
                     raise InvalidReservationStateError("Reservation has expired")
 
                 settle_amount = self._validate_settle_amount(row, actual_amount_micros)
                 tx_id = f"tx_{uuid.uuid4().hex}"
-                final_merchant = merchant or row["merchant"] or "unknown"
                 final_mandate_hash = mandate_hash or row["mandate_hash"]
                 receipt_hash = canonical_hash(
                     {
@@ -450,14 +548,6 @@ class PostgresLedger:
                         "mandate_id": mandate_id,
                         "mandate_hash": final_mandate_hash,
                         "issued_at": now_iso,
-                    }
-                )
-                fingerprint = canonical_hash(
-                    {
-                        "reservation_id": reservation_id,
-                        "amount_micros": settle_amount,
-                        "protocol": protocol,
-                        "merchant": final_merchant,
                     }
                 )
 
@@ -477,7 +567,8 @@ class PostgresLedger:
                     merchant=final_merchant,
                     amount_micros=settle_amount,
                     currency=row["currency"],
-                    idempotency_key=f"settle:{reservation_id}",
+                    idempotency_key=tx_idem_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     receipt_url=receipt_url,
                     receipt_hash=receipt_hash,
@@ -492,12 +583,12 @@ class PostgresLedger:
                 )
                 assert updated_res is not None
                 self._commit()
+                committed = True
                 tx = row_to_transaction(tx_row)
                 return row_to_reservation(updated_res), tx, receipt_from_tx(tx)
-            except InvalidReservationStateError:
-                raise
             except Exception:
-                self._rollback()
+                if not committed:
+                    self._rollback()
                 raise
 
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation:
@@ -539,16 +630,19 @@ class PostgresLedger:
                 raise
 
     def _find_idempotent_transaction(
-        self, idempotency_key: str, fingerprint: str
+        self, agent_id: str, idempotency_key: str, fingerprint: str, payload_hash: str
     ) -> tuple[Transaction, Receipt] | None:
         existing = pg_fetchone(
             self._conn,
-            "SELECT * FROM transactions WHERE idempotency_key = %s",
-            (idempotency_key,),
+            "SELECT * FROM transactions WHERE agent_id = %s AND idempotency_key = %s",
+            (agent_id, idempotency_key),
         )
         if existing is None:
             return None
-        if existing["request_fingerprint"] != fingerprint:
+        stored_hash = existing["payload_hash"]
+        if (stored_hash and stored_hash != payload_hash) or (
+            existing["request_fingerprint"] != fingerprint
+        ):
             raise IdempotencyConflictError(
                 f"Idempotency key {idempotency_key!r} reused with different payload"
             )
@@ -571,6 +665,7 @@ class PostgresLedger:
         receipt_url: str | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Transaction, Receipt]:
         """Directly record an idempotent append-only transaction without prior reservation."""
         if amount_micros < 0:
@@ -579,6 +674,13 @@ class PostgresLedger:
         now_dt = utc_now(now)
         now_iso = to_iso(now_dt)
         day_utc = now_dt.strftime("%Y-%m-%d")
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=merchant,
+            protocol=protocol,
+        )
         fingerprint = canonical_hash(
             {
                 "agent_id": agent_id,
@@ -589,6 +691,7 @@ class PostgresLedger:
                 "mandate_id": mandate_id,
                 "mandate_hash": mandate_hash,
                 "task_id": task_id,
+                "payload_hash": resolved_hash,
             }
         )
 
@@ -596,7 +699,9 @@ class PostgresLedger:
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
-                existing = self._find_idempotent_transaction(idempotency_key, fingerprint)
+                existing = self._find_idempotent_transaction(
+                    agent_id, idempotency_key, fingerprint, resolved_hash
+                )
                 if existing is not None:
                     self._commit()
                     return existing
@@ -631,6 +736,7 @@ class PostgresLedger:
                     amount_micros=amount_micros,
                     currency=norm_currency,
                     idempotency_key=idempotency_key,
+                    payload_hash=resolved_hash,
                     fingerprint=fingerprint,
                     receipt_url=receipt_url,
                     receipt_hash=receipt_hash,

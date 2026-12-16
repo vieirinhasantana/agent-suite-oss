@@ -276,18 +276,24 @@ def test_unified_agent_suite_oss_exports() -> None:
         core_x402,
     )
 
-    assert __version__ == "0.3.3"
+    assert __version__ == "0.3.4"
     assert hasattr(core_auth, "MLDSAKeyPair")
     assert hasattr(core_auth, "KeyRing")
     assert not hasattr(core_auth, "Ed25519KeyPair")
     assert hasattr(core_ap2, "sign_mandate")
     assert hasattr(core_ledger, "PostgresConnectionPool")
+    assert hasattr(core_ledger, "compute_ledger_payload_hash")
+    assert hasattr(core_ledger, "KeyedAsyncLock")
     assert hasattr(core_a2a, "A2AClient")
     assert hasattr(core_mcp, "DualTransportMCPServer")
+    assert hasattr(core_mcp, "AdminSecretMiddleware")
+    assert hasattr(core_mcp, "validate_agent_runtime_env")
     assert hasattr(core_observability, "ObservabilityMiddleware")
     assert hasattr(core_x402, "HTTPFacilitatorClient")
     assert hasattr(core_x402, "EvmX402Settler")
     assert hasattr(core_x402, "sign_eip3009_authorization")
+    assert hasattr(core_x402, "parse_x402_payment_requirement")
+    assert hasattr(core_x402, "AllowedDomainsPolicyHook")
 
 
 def _exec_pg_on_sqlite(

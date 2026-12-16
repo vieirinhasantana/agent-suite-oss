@@ -21,3 +21,9 @@ class ReservationNotFoundError(LedgerError):
 
 class InvalidReservationStateError(LedgerError):
     """Raised when a reservation cannot transition from its current state."""
+
+
+class DuplicateIntentWindowError(LedgerError):
+    """Raised when a duplicate spend intent arrives with a new key inside the loop guard window."""
+
+    code: str = "DUPLICATE_INTENT_WINDOW"
