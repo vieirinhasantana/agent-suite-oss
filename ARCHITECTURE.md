@@ -40,7 +40,7 @@
 - `application/`: `signer.py` (`sign_mandate`, `verify_mandate`)
 
 ### `core_ledger`
-- `domain/`: `exceptions.py`, `money.py` (`to_micros`, `from_micros`, `format_micros`), `models.py` (`Reservation`, `Transaction`, `Receipt`, `DailySpendSummary`), `ports.py` (`LedgerRepository`, `AsyncLedgerRepository`)
+- `domain/`: `exceptions.py` (`DuplicateIntentWindowError`), `locks.py` (`KeyedAsyncLock`, `KeyedThreadLock`), `money.py` (`to_micros`, `from_micros`, `format_micros`), `models.py` (`Reservation`, `ReservationStatus`, `Transaction`, `Receipt`, `DailySpendSummary`, `compute_ledger_payload_hash`), `ports.py` (`LedgerRepository`, `AsyncLedgerRepository`)
 - `infrastructure/`: `migrations.py`, `sqlite_schema.py`, `sqlite_ledger.py` (`SQLiteLedger`), `postgres_connection.py` (`PostgresConnectionPool`), `postgres_schema.py`, `postgres_ledger.py` (`PostgresLedger`), `async_postgres.py` (`AsyncPostgresConnectionPool`, `AsyncPostgresLedger`), `factory.py`, `csv_exporter.py`
 
 ### `core_a2a`
@@ -50,13 +50,13 @@
 - `interfaces/`: `router.py` (`build_a2a_router`), `server.py` (`A2AServer`)
 
 ### `core_mcp`
-- `domain/`: `auth.py` (`MCPAuthContext`, `OAuthProtectedResourceMetadata`, `get_current_auth`, `has_required_scopes`, `validate_tool_signature`), `ports.py` (`TokenVerifier`)
+- `domain/`: `auth.py` (`MCPAuthContext`, `OAuthProtectedResourceMetadata`, `get_current_auth`, `has_required_scopes`, `validate_tool_signature`, `verify_admin_bearer_token`, `validate_admin_secret`, `validate_agent_runtime_env`), `ports.py` (`TokenVerifier`)
 - `infrastructure/`: `verifiers.py` (`MLDSAJWTVerifier`, `StaticAPIKeyVerifier`, `OAuth2IntrospectionVerifier`)
-- `interfaces/`: `middleware.py` (`MCPAuthMiddleware`), `server.py` (`DualTransportMCPServer`), `dual.py` (`create_dual_protocol_app`)
+- `interfaces/`: `middleware.py` (`MCPAuthMiddleware`), `hardening.py` (`AdminSecretMiddleware`, `is_admin_authenticated`, `RateLimitMiddleware`, `MaxBodySizeMiddleware`, `SecurityHeadersMiddleware`), `server.py` (`DualTransportMCPServer`), `dual.py` (`create_dual_protocol_app`)
 
 ### `core_x402`
-- `domain/`: `exceptions.py`, `models.py` (`PaymentRequirement`, `PaymentProof`, `PaymentSettlementResult`, header codecs), `ports.py` (`PaymentVerifier`, `PaymentSettler`, `PaymentPolicyHook`, `X402ReplayStore`), `policies.py` (`MaxAmountPolicyHook`)
-- `infrastructure/`: `replay_store.py` (`InMemoryX402ReplayStore`, `SQLiteX402ReplayStore`, `PostgresX402ReplayStore`, `create_x402_replay_store`), `facilitator.py` (`InMemoryFacilitator`, `HTTPFacilitatorClient`), `evm_settler.py` (`EvmX402Settler`, `sign_eip3009_authorization`, `EVM_NETWORKS`, `EvmNetworkConfig`, `EvmErc20Sender`, `EvmErc20TransferResult`, `encode_erc20_transfer_data`, `is_valid_evm_address`, `micros_to_token_base_units`, `resolve_evm_network_config` via optional `[crypto]` extra), `client.py` (`X402Client`, `X402Response`)
+- `domain/`: `exceptions.py`, `models.py` (`PaymentRequirement`, `PaymentProof`, `PaymentSettlementResult`, header codecs), `challenge_parser.py` (`parse_x402_challenge`, `HEADER_PAYMENT_REQUIRED_V2`), `ports.py` (`PaymentVerifier`, `PaymentSettler`, `PaymentPolicyHook`, `X402ReplayStore`), `policies.py` (`MaxAmountPolicyHook`, `AllowedDomainsPolicyHook`, `CompositePolicyHook`)
+- `infrastructure/`: `replay_store.py` (`InMemoryX402ReplayStore`, `SQLiteX402ReplayStore`, `PostgresX402ReplayStore`, `create_x402_replay_store`), `facilitator.py` (`InMemoryFacilitator`, `HTTPFacilitatorClient`), `evm_settler.py` (`EvmX402Settler`, `sign_eip3009_authorization`, `EVM_NETWORKS`, `EvmNetworkConfig`, `EvmErc20Sender`, `EvmErc20TransferResult`, `encode_erc20_transfer_data`, `is_valid_evm_address`, `micros_to_token_base_units`, `resolve_evm_network_config` via optional `[crypto]` extra), `client.py` (`X402Client`, `X402Response`, `parse_x402_payment_requirement`)
 - `interfaces/`: `middleware.py` (`X402Middleware`, `X402RoutePrice`)
 
 ### `core_observability`
